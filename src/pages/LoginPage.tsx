@@ -20,34 +20,12 @@ import { Modal } from '../components/UI';
 import { OtpChallengeInfo } from '../types';
 import { isWebAuthnSupported } from '../lib/webauthn';
 
-const GoogleMark: React.FC = () => (
-  <svg aria-hidden="true" viewBox="0 0 24 24" className="h-4 w-4 shrink-0">
-    <path
-      fill="#4285F4"
-      d="M23.52 12.27c0-.79-.07-1.54-.2-2.27H12v4.51h6.47c-.29 1.51-1.15 2.79-2.44 3.64v3.02h3.95c2.31-2.13 3.54-5.27 3.54-8.9z"
-    />
-    <path
-      fill="#34A853"
-      d="M12 24c3.24 0 5.96-1.07 7.95-2.91l-3.95-3.02c-1.07.72-2.44 1.15-4 1.15-3.07 0-5.67-2.07-6.6-4.86H1.32v3.12C3.31 21.43 7.36 24 12 24z"
-    />
-    <path
-      fill="#FBBC05"
-      d="M5.4 14.36c-.24-.72-.38-1.49-.38-2.36s.14-1.64.38-2.36V6.52H1.32C.48 8.2 0 10.05 0 12s.48 3.8 1.32 5.48l4.08-3.12z"
-    />
-    <path
-      fill="#EA4335"
-      d="M12 4.78c1.76 0 3.34.61 4.59 1.8l3.44-3.44C17.95 1.19 15.23 0 12 0 7.36 0 3.31 2.57 1.32 6.52l4.08 3.12c.93-2.79 3.53-4.86 6.6-4.86z"
-    />
-  </svg>
-);
-
 export const LoginPage: React.FC = () => {
   const {
     navigate,
     login,
     verifyLoginOtp,
     resendLoginOtp,
-    loginWithGoogle,
     loginWithPasskey,
     authLoading,
     pushToast,
@@ -149,16 +127,6 @@ export const LoginPage: React.FC = () => {
     }
   };
 
-  const handleGoogleSignIn = async () => {
-    setError(null);
-    clearLoginNotice();
-    try {
-      await loginWithGoogle();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Google sign-in was cancelled or unavailable.');
-    }
-  };
-
   const handlePasskeySignIn = async () => {
     setError(null);
     clearLoginNotice();
@@ -239,7 +207,7 @@ export const LoginPage: React.FC = () => {
                 <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 dark:bg-amber-950 p-3 text-xs text-amber-800 dark:text-amber-300">
                   Email dispatch provider is not configured in this environment. Configure{' '}
                   <span className="font-mono font-medium">RESEND_API_KEY</span> or{' '}
-                  <span className="font-mono font-medium">OTP_WEBHOOK_URL</span>, or sign in with Google below.
+                  <span className="font-mono font-medium">OTP_WEBHOOK_URL</span>.
                 </div>
               )}
 
@@ -321,7 +289,7 @@ export const LoginPage: React.FC = () => {
             <>
               <h1 className="font-display font-semibold text-xl text-slate-900 dark:text-slate-100">Sign in</h1>
               <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
-                Enter your account credentials or continue with Google.
+                Enter your account credentials to access your workspace.
               </p>
 
               {loginNotice && (
@@ -344,38 +312,30 @@ export const LoginPage: React.FC = () => {
                 </div>
               )}
 
-              <div className="mt-5 space-y-2.5">
-                <button
-                  type="button"
-                  disabled={authLoading}
-                  onClick={handleGoogleSignIn}
-                  className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 text-slate-800 dark:text-slate-200 text-sm font-medium transition-colors flex items-center justify-center gap-2.5 disabled:opacity-60"
-                >
-                  <GoogleMark />
-                  <span>Continue with Google</span>
-                </button>
+              {webAuthnAvailable && (
+                <>
+                  <div className="mt-5">
+                    <button
+                      type="button"
+                      disabled={authLoading}
+                      onClick={handlePasskeySignIn}
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-800 hover:bg-slate-200/70 text-slate-800 dark:text-slate-200 text-sm font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
+                    >
+                      <Fingerprint className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+                      <span>Sign in with Face ID / Passkey</span>
+                    </button>
+                  </div>
 
-                {webAuthnAvailable && (
-                  <button
-                    type="button"
-                    disabled={authLoading}
-                    onClick={handlePasskeySignIn}
-                    className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-800 hover:bg-slate-200/70 text-slate-800 dark:text-slate-200 text-sm font-medium transition-colors flex items-center justify-center gap-2 disabled:opacity-60"
-                  >
-                    <Fingerprint className="w-4 h-4 text-blue-700 dark:text-blue-400" />
-                    <span>Sign in with Face ID / Passkey</span>
-                  </button>
-                )}
-              </div>
-
-              <div className="relative my-5">
-                <div className="absolute inset-0 flex items-center">
-                  <div className="w-full border-t border-slate-200 dark:border-slate-800" />
-                </div>
-                <div className="relative flex justify-center text-xs">
-                  <span className="bg-white dark:bg-slate-900 px-2.5 text-slate-500">or use password</span>
-                </div>
-              </div>
+                  <div className="relative my-5">
+                    <div className="absolute inset-0 flex items-center">
+                      <div className="w-full border-t border-slate-200 dark:border-slate-800" />
+                    </div>
+                    <div className="relative flex justify-center text-xs">
+                      <span className="bg-white dark:bg-slate-900 px-2.5 text-slate-500">or use password</span>
+                    </div>
+                  </div>
+                </>
+              )}
 
               <form onSubmit={handleSubmit} className="space-y-4" noValidate>
                 <div>

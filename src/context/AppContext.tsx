@@ -32,11 +32,6 @@ import {
 } from '../lib/crypto';
 import { clearLocalKeys, loadLocalKeys, saveLocalKeys } from '../lib/keyStore';
 import {
-  signInWithGooglePopup,
-  signOutFirebaseSession,
-  syncUserPreferenceProfile,
-} from '../lib/firebase';
-import {
   assertPasskeyCredential,
   createPasskeyCredential,
   WebAuthnAuthServerOptions,
@@ -125,7 +120,6 @@ interface AppContextValue {
   login: (identifier: string, password: string, rememberMe: boolean) => Promise<OtpChallengeInfo>;
   verifyLoginOtp: (challengeId: string, code: string) => Promise<void>;
   resendLoginOtp: (challengeId: string) => Promise<OtpChallengeInfo>;
-  loginWithGoogle: () => Promise<void>;
   loginWithPasskey: (identifier?: string) => Promise<void>;
   registerPasskey: (deviceLabel?: string) => Promise<WebAuthnCredentialSummary>;
   removePasskey: (credentialRecordId: string) => Promise<void>;
@@ -842,11 +836,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setUser(data.user);
       await ensureLocalKeysForUser(data.user);
       await refreshWorkspace();
-      void syncUserPreferenceProfile({
-        displayName: data.user.fullName,
-        theme: data.user.theme,
-        compactDensity: data.user.accountSettings.compactDensity,
-      }).catch(() => {});
       pushToast({
         variant: 'success',
         title: toastTitle,
@@ -921,31 +910,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       deliveryConfigured: data.deliveryConfigured,
     };
   }, []);
-
-  const loginWithGoogle = useCallback(async () => {
-    setAuthLoading(true);
-    try {
-      const { idToken } = await signInWithGooglePopup();
-      const res = await fetch('/api/auth/google', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        credentials: 'same-origin',
-        body: JSON.stringify({ idToken }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        await signOutFirebaseSession().catch(() => {});
-        throw new Error(data?.error || 'Google sign-in failed.');
-      }
-      await completeAuthenticatedEntry(
-        data,
-        data.isNewUser ? 'Account created with Google' : 'Signed in with Google',
-        `Welcome, ${data.user.fullName}.`
-      );
-    } finally {
-      setAuthLoading(false);
-    }
-  }, [completeAuthenticatedEntry]);
 
   const loginWithPasskey = useCallback(
     async (identifier?: string) => {
@@ -1039,7 +1003,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     } catch {
       // Proceed with local cleanup even if session already expired
     } finally {
-      await signOutFirebaseSession().catch(() => {});
       clearClientAuthState();
       setLoginNotice('You have been signed out successfully.');
       navigate('/login', { replace: true, preserveLoginNotice: true });
@@ -1065,11 +1028,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         userRef.current = res.user;
         writeThemeHint(res.user.theme);
         setUser(res.user);
-        void syncUserPreferenceProfile({
-          displayName: res.user.fullName,
-          theme: res.user.theme,
-          compactDensity: res.user.accountSettings.compactDensity,
-        }).catch(() => {});
       } catch (err) {
         const revertedUser: UserProfile = { ...current, theme: previousTheme };
         userRef.current = revertedUser;
@@ -1099,11 +1057,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       });
       userRef.current = res.user;
       setUser(res.user);
-      void syncUserPreferenceProfile({
-        displayName: res.user.fullName,
-        theme: res.user.theme,
-        compactDensity: res.user.accountSettings.compactDensity,
-      }).catch(() => {});
       pushToast({ variant: 'success', title: 'Profile updated' });
     },
     [apiFetch, pushToast]
@@ -1116,11 +1069,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         body: JSON.stringify(data),
       });
       setUser(res.user);
-      void syncUserPreferenceProfile({
-        displayName: res.user.fullName,
-        theme: res.user.theme,
-        compactDensity: res.user.accountSettings.compactDensity,
-      }).catch(() => {});
       pushToast({ variant: 'success', title: 'Settings saved' });
     },
     [apiFetch, pushToast]
@@ -1158,7 +1106,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         method: 'DELETE',
         body: JSON.stringify({ password }),
       });
-      await signOutFirebaseSession().catch(() => {});
       if (currentId) {
         await clearLocalKeys(currentId);
       }
@@ -1482,7 +1429,6 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         login,
         verifyLoginOtp,
         resendLoginOtp,
-        loginWithGoogle,
         loginWithPasskey,
         registerPasskey,
         removePasskey,

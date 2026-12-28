@@ -5,8 +5,6 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth as getFirebaseAdminAuth } from 'firebase-admin/auth';
 import { createServer as createViteServer } from 'vite';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
@@ -17,37 +15,6 @@ import {
   withRetry,
   writeJsonAtomicSync,
 } from './server/reliability';
-
-const FIREBASE_CONFIG_PATH = path.resolve(process.cwd(), 'firebase-applet-config.json');
-let firebaseAdminProjectId: string | null = null;
-try {
-  if (fs.existsSync(FIREBASE_CONFIG_PATH)) {
-    const parsedCfg = JSON.parse(fs.readFileSync(FIREBASE_CONFIG_PATH, 'utf8')) as {
-      projectId?: string;
-    };
-    if (parsedCfg?.projectId && parsedCfg.projectId !== 'remixed-project-id') {
-      firebaseAdminProjectId = parsedCfg.projectId;
-    }
-  }
-} catch {
-  firebaseAdminProjectId = null;
-}
-
-function verifyFirebaseGoogleTokenDefault(idToken: string): Promise<{
-  uid: string;
-  email?: string;
-  email_verified?: boolean;
-  name?: string;
-  picture?: string;
-}> {
-  if (!firebaseAdminProjectId) {
-    throw new Error('Firebase project is not configured on this server.');
-  }
-  const adminApp = getApps().length
-    ? getApp()
-    : initializeApp({ projectId: firebaseAdminProjectId });
-  return getFirebaseAdminAuth(adminApp).verifyIdToken(idToken);
-}
 
 export type UserRole = 'user' | 'academic_reviewer' | 'admin';
 export type AccountStatus = 'active' | 'suspended';
@@ -87,8 +54,7 @@ interface StoredUser {
   suspendedAt?: string | null;
   suspensionReason?: string | null;
   isInteractiveStudyPeer?: boolean;
-  authProvider?: 'local' | 'google';
-  googleSub?: string | null;
+  authProvider?: 'local';
   emailVerified?: boolean;
   encryptedPeerKeys?: EncryptedSecretEnvelope;
   publicKeys: {
@@ -783,13 +749,6 @@ export interface CreateAppOptions {
     challengeId: string;
     code: string;
   }) => void | Promise<void>;
-  verifyGoogleIdToken?: (idToken: string) => Promise<{
-    uid: string;
-    email?: string;
-    email_verified?: boolean;
-    name?: string;
-    picture?: string;
-  }>;
 }
 
 function maskEmailAddress(email: string): string {
@@ -802,7 +761,9 @@ function maskEmailAddress(email: string): string {
 export async function createCryptoChatApp(options: CreateAppOptions = {}): Promise<Express> {
   const DATA_DIR = options.dataDir
     ? path.resolve(options.dataDir)
-    : path.resolve(process.cwd(), '.cryptochat-data');
+    : process.env.CRYPTOCHAT_DATA_DIR?.trim()
+      ? path.resolve(process.env.CRYPTOCHAT_DATA_DIR.trim())
+      : path.resolve(process.cwd(), '.cryptochat-data');
   const DATA_FILE = path.resolve(DATA_DIR, 'store.json');
   const configuredBackups =
     options.maxBackups ?? Number.parseInt(process.env.CRYPTOCHAT_MAX_BACKUPS || '15', 10);
@@ -1936,7 +1897,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       if (!dispatchResult.delivered && process.env.NODE_ENV === 'production') {
         res.status(503).json({
           error:
-            'Verification code email delivery is unavailable until RESEND_API_KEY or OTP_WEBHOOK_URL is configured. You can sign in with Google instead.',
+            'Verification code email delivery is unavailable until RESEND_API_KEY or OTP_WEBHOOK_URL is configured.',
         });
         return;
       }
@@ -2115,155 +2076,6 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     } catch {
       res.status(503).json({ error: 'Unable to resend verification code right now.' });
     }
-  });
-
-  // Auth: Google Sign-In / Sign-Up (Firebase ID Token verification — zero IAM required)
-  app.post('/api/auth/google', async (req: Request, res: Response) => {
-    if (!checkIpRateLimit(req, res, 'google-auth')) return;
-
-    const { idToken, publicKeys } = req.body ?? {};
-    if (typeof idToken !== 'string' || idToken.trim().length < 20) {
-      res.status(400).json({ error: 'A valid Google sign-in token is required.' });
-      return;
-    }
-
-    let decoded: {
-      uid: string;
-      email?: string;
-      email_verified?: boolean;
-      name?: string;
-      picture?: string;
-    };
-    try {
-      const verifier = options.verifyGoogleIdToken ?? verifyFirebaseGoogleTokenDefault;
-      decoded = await verifier(idToken.trim());
-    } catch {
-      res.status(401).json({ error: 'Google sign-in verification failed. Please try again.' });
-      return;
-    }
-
-    const rawEmail = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
-    if (!decoded.uid || !rawEmail || decoded.email_verified !== true) {
-      res.status(403).json({
-        error: 'Your Google account email must be verified to sign in to CryptoChat.',
-      });
-      return;
-    }
-
-    let validEcdhJwk: JsonWebKey | null = null;
-    let validEcdsaJwk: JsonWebKey | null = null;
-    if (publicKeys?.ecdhPublicJwk || publicKeys?.ecdsaPublicJwk) {
-      validEcdhJwk = validatePublicEcJwk(publicKeys.ecdhPublicJwk);
-      validEcdsaJwk = validatePublicEcJwk(publicKeys.ecdsaPublicJwk);
-      if (!validEcdhJwk || !validEcdsaJwk) {
-        res.status(400).json({ error: 'Invalid public key parameters submitted.' });
-        return;
-      }
-    }
-
-    let user = store.users.find((u) => !u.isInteractiveStudyPeer && u.googleSub === decoded.uid);
-    if (!user) {
-      const matchedByEmail = store.users.find(
-        (u) => !u.isInteractiveStudyPeer && u.email === rawEmail
-      );
-      if (matchedByEmail) {
-        if (matchedByEmail.googleSub && matchedByEmail.googleSub !== decoded.uid) {
-          res.status(409).json({ error: 'This email is already linked to another Google account.' });
-          return;
-        }
-        matchedByEmail.googleSub = decoded.uid;
-        matchedByEmail.emailVerified = true;
-        user = matchedByEmail;
-      }
-    }
-
-    if (user && user.status === 'suspended') {
-      const clientIp = extractClientIp(req);
-      recordSecurityEvent({
-        type: 'suspended_login_attempt',
-        severity: 'medium',
-        userId: user.id,
-        identifier: user.username,
-        ipAddress: clientIp,
-        approxLocation: approximateLocationFromIp(clientIp, req),
-        summary: `Blocked Google sign-in attempt for suspended account @${user.username}.`,
-      });
-      saveStore();
-      res.status(403).json({
-        error: 'This account has been suspended. Contact an administrator for assistance.',
-      });
-      return;
-    }
-
-    if (!user) {
-      const baseSlug =
-        rawEmail
-          .split('@')[0]
-          .replace(/[^a-z0-9_.-]/g, '')
-          .slice(0, 20) || 'user';
-      let candidateUsername = baseSlug.length >= 3 ? baseSlug : `${baseSlug}_cc`;
-      while (store.users.some((u) => u.username === candidateUsername)) {
-        candidateUsername = `${baseSlug.slice(0, 18)}_${crypto.randomBytes(2).toString('hex')}`;
-      }
-      const now = new Date().toISOString();
-      const displayName =
-        typeof decoded.name === 'string' && decoded.name.trim().length >= 2
-          ? decoded.name.trim().slice(0, 80)
-          : candidateUsername;
-
-      user = {
-        id: crypto.randomUUID(),
-        fullName: displayName,
-        username: candidateUsername,
-        email: rawEmail,
-        role: 'user',
-        status: 'active',
-        theme: 'light',
-        passwordHash: '',
-        passwordSalt: '',
-        authProvider: 'google',
-        googleSub: decoded.uid,
-        emailVerified: true,
-        bio: '',
-        department: '',
-        createdAt: now,
-        online: true,
-        lastSeenAt: now,
-        lastLoginAt: now,
-        publicKeys: {
-          ecdhPublicJwk: validEcdhJwk,
-          ecdsaPublicJwk: validEcdsaJwk,
-          fingerprint: computeKeyFingerprintServer(validEcdhJwk, validEcdsaJwk),
-          keyAlgorithm: 'ECDH P-256 / ECDSA P-256',
-          rotatedAt: now,
-        },
-        encryptionSettings: {
-          defaultCipher: 'AES-256-GCM',
-          keyAgreement: 'ECDH-P256',
-          signatureScheme: 'ECDSA-P256',
-          autoVerifySignatures: true,
-          alertOnKeyChange: true,
-          forwardSecrecy: true,
-          stripAttachmentMetadata: true,
-          keyRotationIntervalDays: 90,
-        },
-        accountSettings: {
-          emailNotifications: true,
-          securityAlerts: true,
-          desktopNotifications: true,
-          compactDensity: false,
-          readReceipts: true,
-          typingIndicators: true,
-        },
-      };
-      store.users.push(user);
-    }
-
-    issueAuthenticatedSession(req, res, user, {
-      identifier: user.email,
-      rememberMe: true,
-      methodLabel: 'Google Account',
-    });
   });
 
   // WebAuthn / Face ID Passkey Registration & Verification

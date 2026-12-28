@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Loader2, Send, Star } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { submitExperienceFeedbackToFirestore } from '../lib/firebase';
 import { ExperienceFeedbackEntry, ExperienceFeedbackSummary } from '../types';
 
 const RATING_LABELS: Record<number, string> = {
@@ -48,17 +47,11 @@ export const LiquidRating: React.FC = () => {
     setSubmitting(true);
     setSavedNotice(false);
     try {
-      const res = await apiFetch<{ feedback: ExperienceFeedbackEntry }>('/api/feedback', {
+      await apiFetch<{ feedback: ExperienceFeedbackEntry }>('/api/feedback', {
         method: 'POST',
         headers: { 'Idempotency-Key': crypto.randomUUID() },
         body: JSON.stringify({ rating: selected, category, comment: comment.trim() }),
       });
-      await submitExperienceFeedbackToFirestore({
-        id: res.feedback.id,
-        rating: res.feedback.rating,
-        category: res.feedback.category,
-        comment: res.feedback.comment,
-      }).catch(() => false);
       const updated = await apiFetch<ExperienceFeedbackSummary>('/api/feedback/summary');
       setSummary(updated);
       setComment('');

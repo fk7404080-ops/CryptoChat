@@ -16,8 +16,6 @@ export const AdminProfilePage: React.FC = () => {
 
   if (!user) return null;
 
-  const isGoogleOnly = user.authProvider === 'google';
-
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
     setPwError(null);
@@ -140,15 +138,9 @@ export const AdminProfilePage: React.FC = () => {
             <h2 className="font-display font-semibold text-base text-slate-900 dark:text-slate-100">
               Update Admin Password
             </h2>
-            {isGoogleOnly ? (
-              <p className="mt-2 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                This administrator account signs in with Google. Password updates are managed through your Google Account security settings.
-              </p>
-            ) : (
-              <>
-                <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                  Use a unique password for your administrator account.
-                </p>
+            <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+              Use a unique password for your administrator account.
+            </p>
 
                 {pwError && (
                   <div
@@ -230,8 +222,6 @@ export const AdminProfilePage: React.FC = () => {
                     <span>Update Password</span>
                   </button>
                 </form>
-              </>
-            )}
           </section>
 
           <section className="lg:col-span-7 rounded-xl bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-slate-800/90 overflow-hidden">

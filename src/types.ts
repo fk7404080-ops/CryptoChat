@@ -45,7 +45,7 @@ export interface UserProfile {
   online: boolean;
   lastSeenAt: string;
   lastLoginAt?: string | null;
-  authProvider?: 'password' | 'google';
+  authProvider?: 'local';
   emailVerified?: boolean;
   publicKeys: PublicKeyBundle;
   encryptionSettings: UserEncryptionSettings;
