@@ -1,9 +1,22 @@
-import React, { useMemo, useState } from 'react';
-import { Eye, EyeOff, ArrowLeft, AlertCircle, Check } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  Eye,
+  EyeOff,
+  ArrowLeft,
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Fingerprint,
+  Loader2,
+  RotateCcw,
+  ScanFace,
+  ShieldCheck,
+} from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { Panda } from '../components/Panda';
 import { SlideSubmit } from '../components/SlideSubmit';
 import { BrandMark } from '../components/BrandMark';
+import { checkWebAuthnSupport, classifyWebAuthnError } from '../lib/webauthn';
 
 function evaluatePasswordStrength(pw: string) {
   const checks = [
@@ -36,7 +49,7 @@ function evaluatePasswordStrength(pw: string) {
 }
 
 export const RegisterPage: React.FC = () => {
-  const { navigate, register, authLoading } = useApp();
+  const { navigate, register, enrollPasskeyWithToken, pushToast, authLoading } = useApp();
   const [field, setField] = useState<'email' | 'password' | null>(null);
   const [fullName, setFullName] = useState('');
   const [username, setUsername] = useState('');
@@ -46,6 +59,15 @@ export const RegisterPage: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Optional first-time passkey setup state (account is NOT signed in yet)
+  const [enrollmentToken, setEnrollmentToken] = useState<string | null>(null);
+  const [enrolledEmail, setEnrolledEmail] = useState<string>('');
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyError, setPasskeyError] = useState<string | null>(null);
+  const [passkeyDone, setPasskeyDone] = useState(false);
+  const enrollInFlightRef = useRef(false);
+
+  const webAuthnSupport = checkWebAuthnSupport();
   const strength = useMemo(() => evaluatePasswordStrength(password), [password]);
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -74,9 +96,61 @@ export const RegisterPage: React.FC = () => {
     }
 
     try {
-      await register(fullName.trim(), username.trim(), email.trim(), password);
+      const result = await register(fullName.trim(), username.trim(), email.trim(), password);
+      setEnrolledEmail(result.email);
+      if (result.passkeyEnrollmentToken) {
+        setEnrollmentToken(result.passkeyEnrollmentToken);
+        setPasskeyError(null);
+        setPasskeyDone(false);
+      } else {
+        pushToast({
+          variant: 'success',
+          title: 'Account created',
+          description: 'Please sign in with your credentials.',
+        });
+        navigate('/login', { replace: true, preserveLoginNotice: true });
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create account.');
+    }
+  };
+
+  const handleGoToSignIn = (withPasskeySuccess = false) => {
+    setEnrollmentToken(null);
+    pushToast({
+      variant: 'success',
+      title: withPasskeySuccess ? 'Account & Passkey ready' : 'Account created',
+      description: withPasskeySuccess
+        ? 'Please sign in using your password or Face ID / Passkey.'
+        : 'Please sign in with your credentials.',
+    });
+    navigate('/login', { replace: true, preserveLoginNotice: true });
+  };
+
+  const handleSetupPasskey = async () => {
+    if (!enrollmentToken || enrollInFlightRef.current) return;
+    setPasskeyError(null);
+
+    if (!webAuthnSupport.supported) {
+      setPasskeyError(
+        webAuthnSupport.reason ||
+          'This device does not support passkeys yet. You can continue to Sign In with email and password.'
+      );
+      return;
+    }
+
+    enrollInFlightRef.current = true;
+    setPasskeyBusy(true);
+    try {
+      await enrollPasskeyWithToken(enrollmentToken, 'Primary device (Face ID / Passkey)');
+      setPasskeyDone(true);
+      setEnrollmentToken(null);
+    } catch (err) {
+      const friendly = classifyWebAuthnError(err, 'register');
+      setPasskeyError(friendly.message);
+    } finally {
+      enrollInFlightRef.current = false;
+      setPasskeyBusy(false);
     }
   };
 
@@ -110,6 +184,107 @@ export const RegisterPage: React.FC = () => {
           // autocomplete, not type: "show password" turns the input into type="text"
           setField(t.autocomplete?.includes('password') ? 'password' : t.type === 'email' || t.autocomplete === 'username' && t.id.includes('identifier') ? 'email' : null);
         }} onBlur={() => setField(null)} onInput={() => setError(null)} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 sm:p-8 shadow-sm">
+          {enrollmentToken || passkeyDone ? (
+            <div className="text-center space-y-5">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-50 text-blue-700 ring-1 ring-blue-100">
+                {passkeyDone ? (
+                  <CheckCircle2 className="h-7 w-7 text-emerald-600" />
+                ) : (
+                  <ScanFace className="h-7 w-7" />
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <h1 className="font-display font-semibold text-xl text-slate-900 dark:text-slate-100">
+                  {passkeyDone ? 'Passkey Added' : 'Secure Your Account'}
+                </h1>
+                <p className="text-sm text-slate-600 dark:text-slate-400">
+                  {passkeyDone
+                    ? 'Your account and passkey are ready. Please sign in manually to access CryptoChat.'
+                    : 'Set up Face ID, Fingerprint or Passkey for faster and safer login.'}
+                </p>
+                {enrolledEmail && (
+                  <p className="text-xs text-slate-500 pt-1">
+                    Account created for <span className="font-medium text-slate-800">{enrolledEmail}</span>
+                  </p>
+                )}
+              </div>
+
+              {passkeyError && (
+                <div
+                  role="alert"
+                  className="p-3.5 rounded-lg bg-rose-50 border border-rose-200 text-left flex items-start gap-2.5 text-xs text-rose-800"
+                >
+                  <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <div className="min-w-0 flex-1">
+                    <p>{passkeyError}</p>
+                    {webAuthnSupport.supported && (
+                      <button
+                        type="button"
+                        disabled={passkeyBusy}
+                        onClick={handleSetupPasskey}
+                        className="mt-2 inline-flex items-center gap-1 font-semibold text-rose-800 hover:underline disabled:opacity-50"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {!passkeyDone && !webAuthnSupport.supported && !passkeyError && (
+                <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                  {webAuthnSupport.reason ||
+                    'Passkeys are unavailable in this browser context. You can continue to sign in with email and password.'}
+                </div>
+              )}
+
+              <div className="space-y-2.5 pt-1">
+                {passkeyDone ? (
+                  <button
+                    type="button"
+                    onClick={() => handleGoToSignIn(true)}
+                    className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-semibold transition-colors"
+                  >
+                    Continue to Sign In
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={passkeyBusy}
+                      onClick={handleSetupPasskey}
+                      className="w-full min-h-[44px] px-4 py-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors inline-flex items-center justify-center gap-2"
+                    >
+                      {passkeyBusy ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Fingerprint className="w-4 h-4" />
+                      )}
+                      <span>
+                        {passkeyBusy ? 'Waiting for device prompt…' : 'Set Up Face ID / Passkey'}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={passkeyBusy}
+                      onClick={() => handleGoToSignIn(false)}
+                      className="w-full min-h-[42px] px-4 py-2 rounded-lg border border-slate-300 text-slate-700 hover:bg-slate-50 text-sm font-medium transition-colors"
+                    >
+                      Skip for now &amp; Sign In
+                    </button>
+                  </>
+                )}
+              </div>
+
+              <p className="inline-flex items-center justify-center gap-1.5 text-[11px] text-slate-500">
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
+                Biometric data stays on your device. You will still sign in before entering chat.
+              </p>
+            </div>
+          ) : (
+            <>
           <h1 className="font-display font-semibold text-xl text-slate-900 dark:text-slate-100">Create your account</h1>
           <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
             Set up your CryptoChat profile to start messaging privately.
@@ -260,6 +435,8 @@ export const RegisterPage: React.FC = () => {
               Sign in
             </button>
           </div>
+            </>
+          )}
         </div>
       </div>
 

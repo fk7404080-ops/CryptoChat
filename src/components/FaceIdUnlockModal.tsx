@@ -1,7 +1,10 @@
-import React, { useState } from 'react';
-import { Fingerprint, Loader2, LogOut, ScanFace, ShieldCheck } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { Fingerprint, Loader2, LogOut, RotateCcw, ScanFace, ShieldCheck } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { isWebAuthnSupported } from '../lib/webauthn';
+import {
+  checkWebAuthnSupport,
+  classifyWebAuthnError,
+} from '../lib/webauthn';
 
 interface FaceIdUnlockModalProps {
   open: boolean;
@@ -12,13 +15,16 @@ export const FaceIdUnlockModal: React.FC<FaceIdUnlockModalProps> = ({ open, onUn
   const { user, webauthnCredentials, verifyBiometricUnlock, registerPasskey, logout } = useApp();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
 
   if (!open || !user) return null;
 
   const hasPasskey = webauthnCredentials.length > 0;
-  const supported = isWebAuthnSupported();
+  const support = checkWebAuthnSupport();
 
   const handleUnlock = async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -28,10 +34,10 @@ export const FaceIdUnlockModal: React.FC<FaceIdUnlockModalProps> = ({ open, onUn
       await verifyBiometricUnlock();
       onUnlocked();
     } catch (err) {
-      setError(
-        err instanceof Error ? err.message : 'Unable to verify device biometrics right now.'
-      );
+      const friendly = classifyWebAuthnError(err, hasPasskey ? 'auth' : 'register');
+      setError(friendly.message);
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   };
@@ -51,20 +57,32 @@ export const FaceIdUnlockModal: React.FC<FaceIdUnlockModalProps> = ({ open, onUn
           Workspace Locked
         </h2>
         <p className="mt-1.5 text-sm text-slate-600 dark:text-slate-400">
-          Signed in as <span className="font-medium text-slate-900 dark:text-slate-200">{user.fullName}</span>.
+          Signed in as{' '}
+          <span className="font-medium text-slate-900 dark:text-slate-200">{user.fullName}</span>.
           {hasPasskey
             ? ' Verify with Face ID, Touch ID, or your device passkey to resume.'
             : ' Register this device passkey once to unlock with biometrics.'}
         </p>
 
         {error && (
-          <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-left text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
-            {error}
+          <div className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-left text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+            <p>{error}</p>
+            {support.supported && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleUnlock}
+                className="mt-2 inline-flex items-center gap-1 font-semibold text-red-800 hover:underline dark:text-red-200"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Retry
+              </button>
+            )}
           </div>
         )}
 
         <div className="mt-6 flex flex-col gap-2.5">
-          {supported ? (
+          {support.supported ? (
             <button
               type="button"
               disabled={busy}
@@ -80,13 +98,14 @@ export const FaceIdUnlockModal: React.FC<FaceIdUnlockModalProps> = ({ open, onUn
                 {busy
                   ? 'Waiting for biometric prompt...'
                   : hasPasskey
-                  ? 'Unlock with Face ID / Passkey'
-                  : 'Set Up & Unlock with Face ID'}
+                    ? 'Unlock with Face ID / Passkey'
+                    : 'Set Up & Unlock with Face ID'}
               </span>
             </button>
           ) : (
             <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
-              Platform passkeys are unavailable in this browser context. Sign out to re-authenticate.
+              {support.reason ||
+                'Platform passkeys are unavailable in this browser context. Sign out to re-authenticate.'}
             </div>
           )}
 

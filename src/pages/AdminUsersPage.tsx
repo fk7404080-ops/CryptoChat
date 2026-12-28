@@ -8,6 +8,10 @@ import {
   ChevronRight,
   Loader2,
   Shield,
+  Ban,
+  Download,
+  Printer,
+  Trash2,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { AdminShell } from '../components/AdminShell';
@@ -17,7 +21,9 @@ import { SplitConfirmButton } from '../components/SplitConfirmButton';
 import {
   AccountStatus,
   AdminUserSummary,
+  IpNetworkType,
   LoginActivityRecord,
+  SecurityEventRecord,
   UserReportRecord,
   UserRole,
 } from '../types';
@@ -30,10 +36,15 @@ interface UserDetailResponse {
     browser: string;
     os: string;
     ipAddress: string;
+    approxLocation?: string;
+    ipType?: IpNetworkType;
+    riskScore?: number;
     createdAt: string;
     lastActiveAt: string;
+    expiresAt?: string;
   }>;
   loginHistory: LoginActivityRecord[];
+  securityEvents?: SecurityEventRecord[];
   reports: UserReportRecord[];
 }
 
@@ -146,20 +157,25 @@ export const AdminUsersPage: React.FC = () => {
           method: 'POST',
           body: JSON.stringify({
             status: confirmTarget.nextStatus,
-            reason: confirmTarget.nextStatus === 'suspended' ? suspensionReason : '',
+            reason:
+              confirmTarget.nextStatus === 'suspended' || confirmTarget.nextStatus === 'banned'
+                ? suspensionReason
+                : '',
           }),
         }
       );
       pushToast({
         variant: 'success',
         title:
-          confirmTarget.nextStatus === 'suspended'
-            ? `Suspended @${res.user.username}`
-            : `Activated @${res.user.username}`,
+          confirmTarget.nextStatus === 'banned'
+            ? `Banned @${res.user.username}`
+            : confirmTarget.nextStatus === 'suspended'
+              ? `Suspended @${res.user.username}`
+              : `Restored @${res.user.username}`,
         description:
-          confirmTarget.nextStatus === 'suspended'
-            ? 'All active sessions for this account were terminated.'
-            : 'The account can sign in again.',
+          confirmTarget.nextStatus === 'active'
+            ? 'The account can sign in again.'
+            : 'All active sessions for this account were terminated.',
       });
       setConfirmTarget(null);
       setSuspensionReason('');
@@ -171,6 +187,74 @@ export const AdminUsersPage: React.FC = () => {
       pushToast({
         variant: 'error',
         title: 'Status update failed',
+        description: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
+  const handleRevokeSession = async (userId: string, sessionId: string) => {
+    try {
+      await apiFetch(`/api/admin/users/${userId}/sessions/${sessionId}`, { method: 'DELETE' });
+      pushToast({ variant: 'success', title: 'Session terminated' });
+      await openUserDetail(userId);
+      await loadUsers();
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Unable to revoke session',
+        description: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
+  const handleRevokeAllSessions = async (userId: string) => {
+    try {
+      const res = await apiFetch<{ revokedCount: number }>(
+        `/api/admin/users/${userId}/sessions/revoke-all`,
+        { method: 'POST' }
+      );
+      pushToast({
+        variant: 'success',
+        title: `Terminated ${res.revokedCount} session(s)`,
+      });
+      await openUserDetail(userId);
+      await loadUsers();
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Unable to revoke sessions',
+        description: err instanceof Error ? err.message : undefined,
+      });
+    }
+  };
+
+  const handleExportRecord = async (targetUser: AdminUserSummary, format: 'csv' | 'json') => {
+    try {
+      const res = await fetch(
+        `/api/admin/users/${encodeURIComponent(targetUser.id)}/export?format=${format}`,
+        { credentials: 'include' }
+      );
+      if (!res.ok) {
+        throw new Error('Export request failed.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `cryptochat-security-${targetUser.username}.${format}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      pushToast({
+        variant: 'success',
+        title: `Exported ${format.toUpperCase()} security record`,
+        description: `Action recorded in the immutable admin audit log.`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Export failed',
         description: err instanceof Error ? err.message : undefined,
       });
     }
@@ -221,6 +305,7 @@ export const AdminUsersPage: React.FC = () => {
                 { id: 'all', label: 'All Statuses' },
                 { id: 'active', label: 'Active' },
                 { id: 'suspended', label: 'Suspended' },
+                { id: 'banned', label: 'Banned' },
               ]}
             />
 
@@ -246,7 +331,7 @@ export const AdminUsersPage: React.FC = () => {
               type="search"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
-              placeholder="Search by email, username, or name…"
+              placeholder="Search by User ID, email, username, or name…"
               aria-label="Search users"
               className="w-full pl-9 pr-3 py-2 rounded-lg bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-slate-800 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-blue-500"
             />
@@ -296,19 +381,39 @@ export const AdminUsersPage: React.FC = () => {
                           <p className="text-xs text-slate-500 dark:text-slate-400">
                             @{u.username} · {u.email}
                           </p>
+                          <p className="text-[11px] font-mono text-slate-400 truncate max-w-[230px]">
+                            ID: {u.id}
+                          </p>
                         </td>
                         <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
                           {formatRole(u.role)}
+                          {(u.riskScore ?? 0) >= 40 && (
+                            <p
+                              className={`text-[11px] font-medium mt-0.5 ${
+                                (u.riskScore ?? 0) >= 75
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-amber-700 dark:text-amber-400'
+                              }`}
+                            >
+                              Risk {u.riskScore}
+                            </p>
+                          )}
                         </td>
                         <td className="py-3 px-4 whitespace-nowrap">
                           <span
                             className={`text-xs font-medium ${
-                              u.status === 'suspended'
-                                ? 'text-rose-600 dark:text-rose-400'
-                                : 'text-emerald-700 dark:text-emerald-400'
+                              u.status === 'banned'
+                                ? 'text-rose-700 dark:text-rose-400'
+                                : u.status === 'suspended'
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-emerald-700 dark:text-emerald-400'
                             }`}
                           >
-                            {u.status === 'suspended' ? 'Suspended' : 'Active'}
+                            {u.status === 'banned'
+                              ? 'Banned'
+                              : u.status === 'suspended'
+                                ? 'Suspended'
+                                : 'Active'}
                           </span>
                         </td>
                         <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-400 tabular-nums whitespace-nowrap">
@@ -321,35 +426,47 @@ export const AdminUsersPage: React.FC = () => {
                           {u.activeSessionCount} / {u.reportCount}
                         </td>
                         <td className="py-3 px-4 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
+                          <div className="inline-flex items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => openUserDetail(u.id)}
-                              className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#141d33] inline-flex items-center gap-1"
+                              className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#141d33] inline-flex items-center gap-1"
                             >
                               <Eye className="w-3.5 h-3.5" />
                               <span>Review</span>
                             </button>
-                            {u.status === 'suspended' ? (
+                            {u.status === 'suspended' || u.status === 'banned' ? (
                               <button
                                 type="button"
                                 onClick={() => setConfirmTarget({ user: u, nextStatus: 'active' })}
-                                className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium inline-flex items-center gap-1"
+                                className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium inline-flex items-center gap-1"
                               >
                                 <UserCheck className="w-3.5 h-3.5" />
-                                <span>Activate</span>
+                                <span>Restore</span>
                               </button>
                             ) : (
-                              <button
-                                type="button"
-                                disabled={isSelf}
-                                onClick={() => setConfirmTarget({ user: u, nextStatus: 'suspended' })}
-                                title={isSelf ? 'Cannot suspend your active admin account' : 'Suspend account'}
-                                className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/70 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1"
-                              >
-                                <UserX className="w-3.5 h-3.5" />
-                                <span>Suspend</span>
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isSelf}
+                                  onClick={() => setConfirmTarget({ user: u, nextStatus: 'suspended' })}
+                                  title={isSelf ? 'Cannot suspend your active admin account' : 'Suspend account'}
+                                  className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-amber-300 dark:border-amber-900/70 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1"
+                                >
+                                  <UserX className="w-3.5 h-3.5" />
+                                  <span>Suspend</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isSelf}
+                                  onClick={() => setConfirmTarget({ user: u, nextStatus: 'banned' })}
+                                  title={isSelf ? 'Cannot ban your active admin account' : 'Ban account'}
+                                  className="min-h-[34px] px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-900/70 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 disabled:opacity-40 text-xs font-medium inline-flex items-center gap-1"
+                                >
+                                  <Ban className="w-3.5 h-3.5" />
+                                  <span>Ban</span>
+                                </button>
+                              </>
                             )}
                           </div>
                         </td>
@@ -390,24 +507,28 @@ export const AdminUsersPage: React.FC = () => {
         </section>
       </div>
 
-      {/* Confirmation Dialog for Activate / Suspend */}
+      {/* Confirmation Dialog for Restore / Suspend / Ban */}
       {confirmTarget && (
         <Modal
           open={Boolean(confirmTarget)}
           onClose={() => setConfirmTarget(null)}
           title={
-            confirmTarget.nextStatus === 'suspended'
-              ? `Suspend @${confirmTarget.user.username}?`
-              : `Activate @${confirmTarget.user.username}?`
+            confirmTarget.nextStatus === 'banned'
+              ? `Ban @${confirmTarget.user.username}?`
+              : confirmTarget.nextStatus === 'suspended'
+                ? `Suspend @${confirmTarget.user.username}?`
+                : `Restore @${confirmTarget.user.username}?`
           }
           description={
-            confirmTarget.nextStatus === 'suspended'
-              ? 'Suspending this account immediately terminates all active sessions and blocks future sign-ins.'
-              : 'Reactivating restores normal sign-in access for this account.'
+            confirmTarget.nextStatus === 'banned'
+              ? 'Banning permanently blocks sign-in and terminates all active sessions until restored by an administrator.'
+              : confirmTarget.nextStatus === 'suspended'
+                ? 'Suspending this account immediately terminates all active sessions and blocks future sign-ins.'
+                : 'Restoring re-enables normal sign-in access for this account.'
           }
         >
           <div className="space-y-4">
-            {confirmTarget.nextStatus === 'suspended' && (
+            {(confirmTarget.nextStatus === 'suspended' || confirmTarget.nextStatus === 'banned') && (
               <div>
                 <label
                   htmlFor="suspend-reason"
@@ -434,9 +555,21 @@ export const AdminUsersPage: React.FC = () => {
                 Close
               </button>
               <SplitConfirmButton
-                label={confirmTarget.nextStatus === 'suspended' ? 'Suspend Account' : 'Activate Account'}
-                confirmLabel={confirmTarget.nextStatus === 'suspended' ? 'Confirm Suspension' : 'Confirm Activation'}
-                tone={confirmTarget.nextStatus === 'suspended' ? 'danger' : 'warning'}
+                label={
+                  confirmTarget.nextStatus === 'banned'
+                    ? 'Ban Account'
+                    : confirmTarget.nextStatus === 'suspended'
+                      ? 'Suspend Account'
+                      : 'Restore Account'
+                }
+                confirmLabel={
+                  confirmTarget.nextStatus === 'banned'
+                    ? 'Confirm Ban'
+                    : confirmTarget.nextStatus === 'suspended'
+                      ? 'Confirm Suspension'
+                      : 'Confirm Restore'
+                }
+                tone={confirmTarget.nextStatus === 'active' ? 'warning' : 'danger'}
                 onConfirm={handleConfirmStatusChange}
               />
             </div>
@@ -444,22 +577,56 @@ export const AdminUsersPage: React.FC = () => {
         </Modal>
       )}
 
-      {/* Account Detail & Individual Login History Modal */}
+      {/* Account Detail, Security Record & Authorized Export Modal */}
       {(detailLoading || detailData) && (
         <Modal
           open={Boolean(detailLoading || detailData)}
           onClose={() => setDetailData(null)}
-          title={detailData ? `Account Review: @${detailData.user.username}` : 'Loading account…'}
-          description="Account status, login history, and report history. Messages and private keys remain inaccessible."
+          title={detailData ? `Security Record: @${detailData.user.username}` : 'Loading account…'}
+          description="Metadata, approximate IP history, sessions, and reports. Messages, attachments, passwords, and tokens remain strictly inaccessible."
         >
           {detailLoading || !detailData ? (
             <div className="py-8 flex items-center justify-center gap-2 text-xs text-slate-500">
               <Loader2 className="w-4 h-4 animate-spin text-blue-700" />
-              <span>Loading account summary…</span>
+              <span>Loading security record…</span>
             </div>
           ) : (
-            <div className="space-y-5 max-h-[70vh] overflow-y-auto pr-1">
+            <div className="space-y-5 max-h-[72vh] overflow-y-auto pr-1">
+              {/* Export Toolbar */}
+              <div className="flex flex-wrap items-center gap-2 pb-3 border-b border-slate-200 dark:border-slate-800 print:hidden">
+                <button
+                  type="button"
+                  onClick={() => handleExportRecord(detailData.user, 'csv')}
+                  className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleExportRecord(detailData.user, 'json')}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => window.print()}
+                  className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  <span>Print / Save PDF</span>
+                </button>
+              </div>
+
               <div className="grid grid-cols-2 gap-3 text-xs">
+                <div>
+                  <p className="text-slate-500">User ID</p>
+                  <p className="font-mono text-[11px] text-slate-900 dark:text-slate-100 mt-0.5 break-all">
+                    {detailData.user.id}
+                  </p>
+                </div>
                 <div>
                   <p className="text-slate-500">Full Name</p>
                   <p className="font-medium text-slate-900 dark:text-slate-100 mt-0.5">
@@ -467,33 +634,47 @@ export const AdminUsersPage: React.FC = () => {
                   </p>
                 </div>
                 <div>
-                  <p className="text-slate-500">Email</p>
+                  <p className="text-slate-500">Email &amp; Verification</p>
                   <p className="font-medium text-slate-900 dark:text-slate-100 mt-0.5 break-all">
-                    {detailData.user.email}
+                    {detailData.user.email} ({detailData.user.emailVerified ? 'Verified' : 'Unverified'})
                   </p>
                 </div>
                 <div>
-                  <p className="text-slate-500">Status</p>
+                  <p className="text-slate-500">Status / Risk Score</p>
                   <p
                     className={`font-medium mt-0.5 ${
-                      detailData.user.status === 'suspended'
-                        ? 'text-rose-600 dark:text-rose-400'
-                        : 'text-emerald-700 dark:text-emerald-400'
+                      detailData.user.status === 'banned'
+                        ? 'text-rose-700 dark:text-rose-400'
+                        : detailData.user.status === 'suspended'
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : 'text-emerald-700 dark:text-emerald-400'
                     }`}
                   >
-                    {detailData.user.status === 'suspended' ? 'Suspended' : 'Active'}
+                    {detailData.user.status === 'banned'
+                      ? 'Banned'
+                      : detailData.user.status === 'suspended'
+                        ? 'Suspended'
+                        : 'Active'}{' '}
+                    · Risk {detailData.user.riskScore ?? 0}/100
                   </p>
                 </div>
                 <div>
-                  <p className="text-slate-500">Registered</p>
+                  <p className="text-slate-500">Registered (Auth Provider)</p>
                   <p className="font-medium text-slate-900 dark:text-slate-100 mt-0.5 tabular-nums">
-                    {formatDate(detailData.user.createdAt)}
+                    {formatDate(detailData.user.createdAt)} · {detailData.user.authProvider === 'google' ? 'Google OAuth' : 'Local'}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-slate-500">Registration IP (Approx.)</p>
+                  <p className="font-mono text-[11px] text-slate-900 dark:text-slate-100 mt-0.5">
+                    {detailData.user.registrationIp || 'Not recorded'}
+                    {detailData.user.registrationApproxLocation ? ` · ${detailData.user.registrationApproxLocation}` : ''}
                   </p>
                 </div>
               </div>
 
               {/* Role Management */}
-              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+              <div className="pt-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3 print:hidden">
                 <div className="flex items-center gap-2 text-xs">
                   <Shield className="w-4 h-4 text-blue-700 dark:text-blue-400" />
                   <span className="font-medium text-slate-700 dark:text-slate-300">Account Role</span>
@@ -510,11 +691,22 @@ export const AdminUsersPage: React.FC = () => {
                 </select>
               </div>
 
-              {/* Active Sessions Summary */}
+              {/* Active Sessions Management */}
               <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
-                <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  Active Sessions ({detailData.sessions.length})
-                </h3>
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Active Sessions ({detailData.sessions.length})
+                  </h3>
+                  {detailData.sessions.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleRevokeAllSessions(detailData.user.id)}
+                      className="text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:underline print:hidden"
+                    >
+                      Revoke All
+                    </button>
+                  )}
+                </div>
                 {detailData.sessions.length === 0 ? (
                   <p className="text-xs text-slate-500">No active sessions.</p>
                 ) : (
@@ -522,28 +714,38 @@ export const AdminUsersPage: React.FC = () => {
                     {detailData.sessions.map((s) => (
                       <div
                         key={s.id}
-                        className="flex items-center justify-between text-xs py-1.5 border-b border-slate-100 dark:border-slate-800/60 last:border-0"
+                        className="flex items-center justify-between gap-3 text-xs py-2 border-b border-slate-100 dark:border-slate-800/60 last:border-0"
                       >
-                        <span className="text-slate-800 dark:text-slate-200">{s.deviceName}</span>
-                        <span className="font-mono text-[11px] text-slate-500 tabular-nums">
-                          {s.ipAddress}
-                        </span>
+                        <div className="min-w-0">
+                          <p className="text-slate-800 dark:text-slate-200 truncate">{s.deviceName}</p>
+                          <p className="font-mono text-[11px] text-slate-500 tabular-nums">
+                            {s.ipAddress} {s.approxLocation ? `· ${s.approxLocation}` : ''}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleRevokeSession(detailData.user.id, s.id)}
+                          className="px-2 py-1 rounded border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 text-[11px] inline-flex items-center gap-1 shrink-0 print:hidden"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          <span>Revoke</span>
+                        </button>
                       </div>
                     ))}
                   </div>
                 )}
               </div>
 
-              {/* Individual Login History */}
+              {/* Individual IP & Login History */}
               <div className="pt-3 border-t border-slate-200 dark:border-slate-800 space-y-2">
                 <h3 className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  Recent Login History ({detailData.loginHistory.length})
+                  IP &amp; Login History ({detailData.loginHistory.length})
                 </h3>
                 {detailData.loginHistory.length === 0 ? (
                   <p className="text-xs text-slate-500">No login events recorded for this user.</p>
                 ) : (
                   <div className="space-y-2">
-                    {detailData.loginHistory.slice(0, 8).map((ev) => (
+                    {detailData.loginHistory.slice(0, 12).map((ev) => (
                       <div
                         key={ev.id}
                         className="text-xs py-1.5 border-b border-slate-100 dark:border-slate-800/60 last:border-0 space-y-0.5"
@@ -557,8 +759,8 @@ export const AdminUsersPage: React.FC = () => {
                             }`}
                           >
                             {ev.status === 'success' ? 'Success' : 'Failed'}
-                            {ev.isNewDevice ? ' · New Device' : ''}
-                            {ev.isUnusual ? ' · Unusual' : ''}
+                            {ev.riskScore !== undefined ? ` · Risk ${ev.riskScore}` : ''}
+                            {ev.torDetected ? ' · Tor' : ev.vpnDetected ? ' · VPN' : ev.proxyDetected ? ' · Proxy' : ''}
                           </span>
                           <span className="font-mono text-[11px] text-slate-500 tabular-nums">
                             {formatDateTime(ev.createdAt)}
@@ -567,12 +769,19 @@ export const AdminUsersPage: React.FC = () => {
                         <p className="text-[11px] text-slate-600 dark:text-slate-400">
                           {ev.browser} on {ev.os} ({ev.deviceType}) ·{' '}
                           <span className="font-mono">{ev.ipAddress}</span> · {ev.approxLocation}
+                          {ev.isp ? ` · ${ev.isp}` : ''}
                         </p>
                       </div>
                     ))}
                   </div>
                 )}
               </div>
+
+              <p className="text-[11px] text-slate-500 pt-2 border-t border-slate-200 dark:border-slate-800 leading-relaxed">
+                Notice: IP-based locations are approximate network estimates only and never represent
+                exact physical addresses or claimed VPN origin IPs. Viewing or exporting this record
+                is logged in the tamper-evident Admin Audit Log.
+              </p>
             </div>
           )}
         </Modal>

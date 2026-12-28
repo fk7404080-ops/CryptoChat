@@ -29,6 +29,10 @@ services:
         generateValue: true
       - key: CRYPTOCHAT_MAX_BACKUPS
         value: "15"
+      - key: CRYPTOCHAT_TRUST_PROXY
+        value: "1"
+      - key: CRYPTOCHAT_WEBAUTHN_RP_ID
+        sync: false
       - key: RESEND_API_KEY
         sync: false
       - key: OTP_FROM_EMAIL

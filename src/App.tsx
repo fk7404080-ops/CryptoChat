@@ -46,6 +46,12 @@ const AdminSecurityPage = lazy(() =>
 const AdminReportsPage = lazy(() =>
   import('./pages/AdminReportsPage').then((m) => ({ default: m.AdminReportsPage }))
 );
+const AdminSessionsPage = lazy(() =>
+  import('./pages/AdminSessionsPage').then((m) => ({ default: m.AdminSessionsPage }))
+);
+const AdminConfigPage = lazy(() =>
+  import('./pages/AdminConfigPage').then((m) => ({ default: m.AdminConfigPage }))
+);
 const AdminProfilePage = lazy(() =>
   import('./pages/AdminProfilePage').then((m) => ({ default: m.AdminProfilePage }))
 );
@@ -253,6 +259,12 @@ const RouterView: React.FC = () => {
           <AdminUsersPage />
         </AdminGate>
       );
+    case '/admin/sessions':
+      return (
+        <AdminGate>
+          <AdminSessionsPage />
+        </AdminGate>
+      );
     case '/admin/logins':
       return (
         <AdminGate>
@@ -269,6 +281,12 @@ const RouterView: React.FC = () => {
       return (
         <AdminGate>
           <AdminReportsPage />
+        </AdminGate>
+      );
+    case '/admin/config':
+      return (
+        <AdminGate>
+          <AdminConfigPage />
         </AdminGate>
       );
     case '/admin/profile':

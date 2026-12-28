@@ -13,6 +13,8 @@ import {
   Sun,
   Moon,
   ShieldCheck,
+  MonitorSmartphone,
+  SlidersHorizontal,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { AppRoute } from '../types';
@@ -28,9 +30,11 @@ interface AdminNavItem {
 const ADMIN_NAV: AdminNavItem[] = [
   { label: 'Overview', route: '/admin', icon: LayoutDashboard },
   { label: 'User Management', route: '/admin/users', icon: Users },
-  { label: 'Login Activity', route: '/admin/logins', icon: Activity },
+  { label: 'Devices & Sessions', route: '/admin/sessions', icon: MonitorSmartphone },
+  { label: 'IP & Login History', route: '/admin/logins', icon: Activity },
   { label: 'Security Monitoring', route: '/admin/security', icon: ShieldAlert },
   { label: 'Reports & Audit', route: '/admin/reports', icon: Flag },
+  { label: 'Security Config', route: '/admin/config', icon: SlidersHorizontal },
   { label: 'Admin Profile', route: '/admin/profile', icon: UserCog },
 ];
 

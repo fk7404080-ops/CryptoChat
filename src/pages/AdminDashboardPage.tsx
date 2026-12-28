@@ -12,6 +12,11 @@ import {
   DatabaseBackup,
   RotateCcw,
   Plus,
+  Ban,
+  ShieldAlert,
+  UserPlus,
+  Flag,
+  Globe,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { AdminShell } from '../components/AdminShell';
@@ -177,11 +182,39 @@ export const AdminDashboardPage: React.FC = () => {
               accent: 'text-emerald-600 dark:text-emerald-400',
             },
             {
-              label: 'Suspended Users',
-              value: stats?.suspendedUsers ?? '—',
+              label: 'Suspended / Banned',
+              value: stats ? `${stats.suspendedUsers} / ${stats.bannedUsers ?? 0}` : '—',
               detail: 'Restricted from sign-in',
-              icon: UserX,
+              icon: stats && (stats.bannedUsers ?? 0) > 0 ? Ban : UserX,
               accent: 'text-rose-600 dark:text-rose-400',
+            },
+            {
+              label: 'New Registrations (24h)',
+              value: stats?.newRegistrations24h ?? '—',
+              detail: 'Joined in the last 24 hours',
+              icon: UserPlus,
+              accent: 'text-blue-700 dark:text-blue-400',
+            },
+            {
+              label: 'Suspicious Accounts',
+              value: stats?.suspiciousAccounts ?? '—',
+              detail: 'Elevated risk score accounts',
+              icon: ShieldAlert,
+              accent: 'text-amber-600 dark:text-amber-400',
+            },
+            {
+              label: 'Reported Users',
+              value: stats?.reportedUsers ?? '—',
+              detail: 'Distinct reported accounts',
+              icon: Flag,
+              accent: 'text-rose-600 dark:text-rose-400',
+            },
+            {
+              label: 'VPN / Proxy / Tor Flags',
+              value: stats?.vpnProxyCount ?? '—',
+              detail: `${stats?.flaggedConnectionsCount ?? 0} total flagged events`,
+              icon: Globe,
+              accent: 'text-amber-600 dark:text-amber-400',
             },
             {
               label: 'Active Sessions',
@@ -454,12 +487,18 @@ export const AdminDashboardPage: React.FC = () => {
                     <div className="text-right shrink-0">
                       <p
                         className={`text-xs font-medium ${
-                          u.status === 'suspended'
-                            ? 'text-rose-600 dark:text-rose-400'
-                            : 'text-emerald-700 dark:text-emerald-400'
+                          u.status === 'banned'
+                            ? 'text-rose-700 dark:text-rose-400'
+                            : u.status === 'suspended'
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
                         }`}
                       >
-                        {u.status === 'suspended' ? 'Suspended' : 'Active'}
+                        {u.status === 'banned'
+                          ? 'Banned'
+                          : u.status === 'suspended'
+                            ? 'Suspended'
+                            : 'Active'}
                       </p>
                       <p className="text-[11px] text-slate-500 tabular-nums">
                         {formatShortDate(u.createdAt)}

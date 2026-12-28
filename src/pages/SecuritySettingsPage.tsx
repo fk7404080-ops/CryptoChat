@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   Monitor,
   Smartphone,
@@ -7,11 +7,15 @@ import {
   Fingerprint,
   ScanFace,
   Trash2,
+  Pencil,
+  Check,
+  X,
+  RotateCcw,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { AppShell } from '../components/AppShell';
 import { SplitConfirmButton } from '../components/SplitConfirmButton';
-import { isWebAuthnSupported } from '../lib/webauthn';
+import { checkWebAuthnSupport, classifyWebAuthnError } from '../lib/webauthn';
 
 export const SecuritySettingsPage: React.FC = () => {
   const {
@@ -21,6 +25,7 @@ export const SecuritySettingsPage: React.FC = () => {
     changePassword,
     revokeSession,
     registerPasskey,
+    renamePasskey,
     removePasskey,
   } = useApp();
 
@@ -34,11 +39,16 @@ export const SecuritySettingsPage: React.FC = () => {
   const [deviceLabel, setDeviceLabel] = useState('This browser (Face ID / Passkey)');
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [passkeyError, setPasskeyError] = useState<string | null>(null);
+  const [editingPasskeyId, setEditingPasskeyId] = useState<string | null>(null);
+  const [editingPasskeyLabel, setEditingPasskeyLabel] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
+  const passkeyInFlightRef = useRef(false);
 
   if (!user) return null;
 
   const isGoogleOnly = user.authProvider === 'google';
-  const webAuthnAvailable = isWebAuthnSupported();
+  const webAuthnSupport = checkWebAuthnSupport();
+  const webAuthnAvailable = webAuthnSupport.supported;
 
   const handlePasswordChange = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -70,16 +80,37 @@ export const SecuritySettingsPage: React.FC = () => {
   };
 
   const handleRegisterPasskey = async () => {
+    if (passkeyInFlightRef.current) return;
+    passkeyInFlightRef.current = true;
     setPasskeyError(null);
     setPasskeyBusy(true);
     try {
       await registerPasskey(deviceLabel.trim() || 'Face ID / Passkey');
     } catch (err) {
-      setPasskeyError(
-        err instanceof Error ? err.message : 'Unable to register biometric passkey.'
-      );
+      const friendly = classifyWebAuthnError(err, 'register');
+      setPasskeyError(friendly.message);
     } finally {
+      passkeyInFlightRef.current = false;
       setPasskeyBusy(false);
+    }
+  };
+
+  const handleSaveRename = async (credentialRecordId: string) => {
+    const clean = editingPasskeyLabel.trim();
+    if (clean.length < 1 || clean.length > 60) {
+      setPasskeyError('Passkey name must be between 1 and 60 characters.');
+      return;
+    }
+    setPasskeyError(null);
+    setRenamingBusy(true);
+    try {
+      await renamePasskey(credentialRecordId, clean);
+      setEditingPasskeyId(null);
+      setEditingPasskeyLabel('');
+    } catch (err) {
+      setPasskeyError(err instanceof Error ? err.message : 'Unable to rename passkey.');
+    } finally {
+      setRenamingBusy(false);
     }
   };
 
@@ -261,8 +292,22 @@ export const SecuritySettingsPage: React.FC = () => {
           </div>
 
           {passkeyError && (
-            <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-800 dark:text-rose-200">
-              {passkeyError}
+            <div className="p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+              <div className="min-w-0 flex-1">
+                <p>{passkeyError}</p>
+                {webAuthnAvailable && (
+                  <button
+                    type="button"
+                    disabled={passkeyBusy}
+                    onClick={handleRegisterPasskey}
+                    className="mt-1.5 inline-flex items-center gap-1 font-semibold text-rose-800 dark:text-rose-200 hover:underline disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    Retry setup
+                  </button>
+                )}
+              </div>
             </div>
           )}
 
@@ -272,7 +317,7 @@ export const SecuritySettingsPage: React.FC = () => {
                 type="text"
                 value={deviceLabel}
                 onChange={(e) => setDeviceLabel(e.target.value)}
-                maxLength={64}
+                maxLength={60}
                 placeholder="Device label (e.g., MacBook Touch ID)"
                 className="flex-1 min-w-0 min-h-[42px] px-3.5 py-2 rounded-lg bg-white dark:bg-[#070b16] border border-slate-300 dark:border-slate-700/80 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
               />
@@ -292,37 +337,97 @@ export const SecuritySettingsPage: React.FC = () => {
             </div>
           ) : (
             <div className="rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 p-3 text-xs text-amber-800 dark:text-amber-300">
-              WebAuthn platform authenticators are not available in this browser environment.
+              {webAuthnSupport.reason ||
+                'WebAuthn platform authenticators are not available in this browser environment.'}
             </div>
           )}
 
           {webauthnCredentials.length > 0 && (
             <div className="divide-y divide-slate-200 dark:divide-slate-800/80 rounded-lg border border-slate-200 dark:border-slate-800/80 overflow-hidden">
-              {webauthnCredentials.map((cred) => (
-                <div
-                  key={cred.id}
-                  className="p-3.5 sm:px-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50/50 dark:bg-slate-900/40"
-                >
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
-                      {cred.deviceLabel}
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                      Added {new Date(cred.createdAt).toLocaleDateString()}
-                      {cred.lastUsedAt
-                        ? ` · Last used ${new Date(cred.lastUsedAt).toLocaleDateString()}`
-                        : ''}
-                    </p>
+              {webauthnCredentials.map((cred) => {
+                const isEditing = editingPasskeyId === cred.id;
+                return (
+                  <div
+                    key={cred.id}
+                    className="p-3.5 sm:px-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-slate-50/50 dark:bg-slate-900/40"
+                  >
+                    <div className="min-w-0 flex-1">
+                      {isEditing ? (
+                        <div className="flex items-center gap-2 max-w-sm">
+                          <input
+                            type="text"
+                            value={editingPasskeyLabel}
+                            onChange={(e) => setEditingPasskeyLabel(e.target.value)}
+                            maxLength={60}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') void handleSaveRename(cred.id);
+                              if (e.key === 'Escape') setEditingPasskeyId(null);
+                            }}
+                            aria-label="New passkey name"
+                            className="flex-1 min-w-0 h-8 px-2.5 rounded-md bg-white dark:bg-[#070b16] border border-slate-300 dark:border-slate-700 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
+                            autoFocus
+                          />
+                          <button
+                            type="button"
+                            disabled={renamingBusy}
+                            onClick={() => void handleSaveRename(cred.id)}
+                            aria-label="Save passkey name"
+                            className="h-8 w-8 rounded-md bg-blue-600 hover:bg-blue-500 text-white inline-flex items-center justify-center disabled:opacity-50"
+                          >
+                            {renamingBusy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Check className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={renamingBusy}
+                            onClick={() => setEditingPasskeyId(null)}
+                            aria-label="Cancel rename"
+                            className="h-8 w-8 rounded-md border border-slate-300 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center justify-center"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {cred.deviceLabel}
+                        </p>
+                      )}
+                      <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums mt-0.5">
+                        Added {new Date(cred.createdAt).toLocaleDateString()}
+                        {cred.lastUsedAt
+                          ? ` · Last used ${new Date(cred.lastUsedAt).toLocaleDateString()}`
+                          : ''}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {!isEditing && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPasskeyId(cred.id);
+                            setEditingPasskeyLabel(cred.deviceLabel);
+                            setPasskeyError(null);
+                          }}
+                          className="h-8 px-2.5 rounded-md border border-slate-200 dark:border-slate-700 text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 inline-flex items-center gap-1.5"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          Rename
+                        </button>
+                      )}
+                      <SplitConfirmButton
+                        size="sm"
+                        label="Remove"
+                        confirmLabel="Confirm"
+                        icon={<Trash2 className="w-3.5 h-3.5" />}
+                        onConfirm={() => removePasskey(cred.id)}
+                      />
+                    </div>
                   </div>
-                  <SplitConfirmButton
-                    size="sm"
-                    label="Remove"
-                    confirmLabel="Confirm"
-                    icon={<Trash2 className="w-3.5 h-3.5" />}
-                    onConfirm={() => removePasskey(cred.id)}
-                  />
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>

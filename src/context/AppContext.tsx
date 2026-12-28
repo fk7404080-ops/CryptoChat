@@ -33,10 +33,18 @@ import {
 import { clearLocalKeys, loadLocalKeys, saveLocalKeys } from '../lib/keyStore';
 import {
   assertPasskeyCredential,
+  classifyWebAuthnError,
   createPasskeyCredential,
   WebAuthnAuthServerOptions,
   WebAuthnRegistrationServerOptions,
 } from '../lib/webauthn';
+
+export interface RegisterResult {
+  email: string;
+  message: string;
+  passkeyEnrollmentToken?: string;
+  emailVerificationRequired?: boolean;
+}
 
 export interface ToastItem {
   id: string;
@@ -123,10 +131,20 @@ interface AppContextValue {
   loginWithGoogle: () => Promise<void>;
   loginWithPasskey: (identifier?: string) => Promise<void>;
   registerPasskey: (deviceLabel?: string) => Promise<WebAuthnCredentialSummary>;
+  enrollPasskeyWithToken: (
+    enrollmentToken: string,
+    deviceLabel?: string
+  ) => Promise<WebAuthnCredentialSummary>;
+  renamePasskey: (credentialRecordId: string, deviceLabel: string) => Promise<WebAuthnCredentialSummary>;
   removePasskey: (credentialRecordId: string) => Promise<void>;
   refreshPasskeys: () => Promise<void>;
   verifyBiometricUnlock: () => Promise<void>;
-  register: (fullName: string, username: string, email: string, password: string) => Promise<void>;
+  register: (
+    fullName: string,
+    username: string,
+    email: string,
+    password: string
+  ) => Promise<RegisterResult>;
   logout: () => Promise<void>;
   refreshWorkspace: () => Promise<void>;
   updateProfile: (data: {
@@ -200,9 +218,11 @@ const VALID_ROUTES: AppRoute[] = [
   '/admin-access',
   '/admin',
   '/admin/users',
+  '/admin/sessions',
   '/admin/logins',
   '/admin/security',
   '/admin/reports',
+  '/admin/config',
   '/admin/profile',
   '/states',
 ];
@@ -780,7 +800,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [navigate, restoreSessionFromServer]);
 
   const register = useCallback(
-    async (fullName: string, username: string, email: string, password: string) => {
+    async (
+      fullName: string,
+      username: string,
+      email: string,
+      password: string
+    ): Promise<RegisterResult> => {
       setAuthLoading(true);
       try {
         const keys = await generateIdentityKeys();
@@ -805,19 +830,23 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         }
         // Save generated E2EE keys locally for when the user signs in manually next
         await saveLocalKeys(data.user.id, keys);
-        // Do NOT authenticate or redirect to dashboard on account creation
+        // Do NOT authenticate or redirect to dashboard on account creation.
+        // Return the scoped enrollment token so RegisterPage can offer optional passkey setup.
         setLoginNotice('Account created successfully. Please sign in.');
-        pushToast({
-          variant: 'success',
-          title: 'Account created',
-          description: 'Please sign in with your credentials.',
-        });
-        navigate('/login', { replace: true, preserveLoginNotice: true });
+        return {
+          email: data.user.email,
+          message: data.message || 'Account created successfully. Please sign in.',
+          passkeyEnrollmentToken:
+            typeof data.passkeyEnrollmentToken === 'string'
+              ? data.passkeyEnrollmentToken
+              : undefined,
+          emailVerificationRequired: Boolean(data.emailVerificationRequired),
+        };
       } finally {
         setAuthLoading(false);
       }
     },
-    [navigate, pushToast]
+    []
   );
 
   const completeAuthenticatedEntry = useCallback(
@@ -920,7 +949,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         const optData = (await optRes.json()) as WebAuthnAuthServerOptions & { error?: string };
         if (!optRes.ok) {
-          throw new Error(optData.error || 'Unable to initiate Face ID / Passkey sign-in.');
+          throw new Error(
+            optData.error || 'Passkey authentication could not be completed. Please try again.'
+          );
         }
         const assertion = await assertPasskeyCredential(optData);
         const verifyRes = await fetch('/api/auth/webauthn/auth/verify', {
@@ -931,9 +962,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         });
         const verifyData = await verifyRes.json();
         if (!verifyRes.ok) {
-          throw new Error(verifyData?.error || 'Biometric sign-in verification failed.');
+          throw new Error(
+            verifyData?.error || 'Passkey authentication could not be completed. Please try again.'
+          );
         }
         await completeAuthenticatedEntry(verifyData, 'Unlocked with Face ID / Passkey');
+      } catch (err) {
+        throw classifyWebAuthnError(err, 'auth');
       } finally {
         setAuthLoading(false);
       }
@@ -1048,27 +1083,107 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const registerPasskey = useCallback(
     async (deviceLabel = 'This device (Face ID / Passkey)'): Promise<WebAuthnCredentialSummary> => {
-      const optData = await apiFetch<WebAuthnRegistrationServerOptions>(
-        '/api/auth/webauthn/register/options',
-        { method: 'POST', body: JSON.stringify({}) }
-      );
-      const created = await createPasskeyCredential(optData);
-      const verified = await apiFetch<{ credential: WebAuthnCredentialSummary }>(
-        '/api/auth/webauthn/register/verify',
-        {
-          method: 'POST',
-          body: JSON.stringify({ ...created, deviceLabel }),
-        }
-      );
-      await refreshPasskeys();
-      pushToast({
-        variant: 'success',
-        title: 'Face ID / Passkey enabled',
-        description: verified.credential.deviceLabel,
-      });
-      return verified.credential;
+      try {
+        const optData = await apiFetch<WebAuthnRegistrationServerOptions>(
+          '/api/auth/webauthn/register/options',
+          { method: 'POST', body: JSON.stringify({}) }
+        );
+        const created = await createPasskeyCredential(optData);
+        const verified = await apiFetch<{ credential: WebAuthnCredentialSummary }>(
+          '/api/auth/webauthn/register/verify',
+          {
+            method: 'POST',
+            body: JSON.stringify({ ...created, deviceLabel }),
+          }
+        );
+        await refreshPasskeys();
+        pushToast({
+          variant: 'success',
+          title: 'Face ID / Passkey enabled',
+          description: verified.credential.deviceLabel,
+        });
+        return verified.credential;
+      } catch (err) {
+        throw classifyWebAuthnError(err, 'register');
+      }
     },
     [apiFetch, pushToast, refreshPasskeys]
+  );
+
+  const enrollPasskeyWithToken = useCallback(
+    async (
+      enrollmentToken: string,
+      deviceLabel = 'Primary device (Face ID / Passkey)'
+    ): Promise<WebAuthnCredentialSummary> => {
+      try {
+        const optRes = await fetch('/api/auth/webauthn/register/options', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Enrollment-Token': enrollmentToken,
+          },
+          credentials: 'same-origin',
+          body: JSON.stringify({}),
+        });
+        const optData = (await optRes.json()) as WebAuthnRegistrationServerOptions & {
+          error?: string;
+        };
+        if (!optRes.ok) {
+          throw new Error(
+            optData.error || 'Passkey setup could not be started. You can sign in and add one in Settings.'
+          );
+        }
+        const created = await createPasskeyCredential(optData);
+        const verifyRes = await fetch('/api/auth/webauthn/register/verify', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Enrollment-Token': enrollmentToken,
+          },
+          credentials: 'same-origin',
+          body: JSON.stringify({ ...created, deviceLabel }),
+        });
+        const verifyData = (await verifyRes.json()) as {
+          credential?: WebAuthnCredentialSummary;
+          error?: string;
+        };
+        if (!verifyRes.ok || !verifyData.credential) {
+          throw new Error(
+            verifyData.error || 'Passkey setup could not be completed. Please try again.'
+          );
+        }
+        return verifyData.credential;
+      } catch (err) {
+        throw classifyWebAuthnError(err, 'register');
+      }
+    },
+    []
+  );
+
+  const renamePasskey = useCallback(
+    async (
+      credentialRecordId: string,
+      deviceLabel: string
+    ): Promise<WebAuthnCredentialSummary> => {
+      const cleanLabel = deviceLabel.trim();
+      const res = await apiFetch<{ credential: WebAuthnCredentialSummary }>(
+        `/api/auth/webauthn/${credentialRecordId}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ deviceLabel: cleanLabel }),
+        }
+      );
+      setWebauthnCredentials((prev) =>
+        prev.map((c) => (c.id === credentialRecordId ? res.credential : c))
+      );
+      pushToast({
+        variant: 'success',
+        title: 'Passkey renamed',
+        description: res.credential.deviceLabel,
+      });
+      return res.credential;
+    },
+    [apiFetch, pushToast]
   );
 
   const removePasskey = useCallback(
@@ -1081,15 +1196,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const verifyBiometricUnlock = useCallback(async () => {
-    const optData = await apiFetch<WebAuthnAuthServerOptions>('/api/auth/webauthn/auth/options', {
-      method: 'POST',
-      body: JSON.stringify({ identifier: userRef.current?.email || '' }),
-    });
-    const assertion = await assertPasskeyCredential(optData);
-    await apiFetch('/api/auth/webauthn/auth/verify', {
-      method: 'POST',
-      body: JSON.stringify(assertion),
-    });
+    try {
+      const optData = await apiFetch<WebAuthnAuthServerOptions>('/api/auth/webauthn/auth/options', {
+        method: 'POST',
+        body: JSON.stringify({ identifier: userRef.current?.email || '' }),
+      });
+      const assertion = await assertPasskeyCredential(optData);
+      await apiFetch('/api/auth/webauthn/auth/verify', {
+        method: 'POST',
+        body: JSON.stringify(assertion),
+      });
+    } catch (err) {
+      throw classifyWebAuthnError(err, 'auth');
+    }
   }, [apiFetch]);
 
   const logout = useCallback(async () => {
@@ -1527,6 +1646,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         loginWithGoogle,
         loginWithPasskey,
         registerPasskey,
+        enrollPasskeyWithToken,
+        renamePasskey,
         removePasskey,
         refreshPasskeys,
         verifyBiometricUnlock,

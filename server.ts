@@ -22,9 +22,18 @@ import {
   getGoogleRedirectUri,
   renderOAuthCallbackHtml,
 } from './server/oauthHelpers';
+import {
+  DEFAULT_SECURITY_CONFIG,
+  IpNetworkType,
+  IpRiskLevel,
+  SecurityConfig,
+  auditHashChain,
+  ipSecurityService,
+  safeCsvExporter,
+} from './server/securityIntel';
 
 export type UserRole = 'user' | 'academic_reviewer' | 'admin';
-export type AccountStatus = 'active' | 'suspended';
+export type AccountStatus = 'active' | 'suspended' | 'banned';
 export type ThemeMode = 'light' | 'dark';
 export type SecuritySeverity = 'low' | 'medium' | 'high' | 'critical';
 export type ReportCategory =
@@ -33,7 +42,7 @@ export type ReportCategory =
   | 'impersonation'
   | 'suspicious_activity'
   | 'other';
-export type ReportStatus = 'pending' | 'reviewed' | 'resolved';
+export type ReportStatus = 'pending' | 'under_review' | 'reviewed' | 'resolved' | 'rejected';
 
 interface EncryptedSecretEnvelope {
   iv: string;
@@ -60,6 +69,13 @@ interface StoredUser {
   lastLoginAt?: string | null;
   suspendedAt?: string | null;
   suspensionReason?: string | null;
+  bannedAt?: string | null;
+  banReason?: string | null;
+  registrationIp?: string | null;
+  registrationApproxLocation?: string | null;
+  registrationNetworkType?: IpNetworkType | null;
+  riskScore?: number;
+  securityAlertsCount?: number;
   isInteractiveStudyPeer?: boolean;
   authProvider?: 'local' | 'google';
   googleSub?: string | null;
@@ -178,6 +194,14 @@ interface StoredLoginActivity {
   isNewDevice: boolean;
   isUnusual: boolean;
   unusualReason: string | null;
+  ipType?: IpNetworkType;
+  isp?: string;
+  riskScore?: number;
+  riskLevel?: IpRiskLevel;
+  riskSignals?: string[];
+  vpnDetected?: boolean;
+  proxyDetected?: boolean;
+  torDetected?: boolean;
   createdAt: string;
 }
 
@@ -224,6 +248,8 @@ interface StoredAdminAuditLog {
   summary: string;
   ipAddress: string;
   createdAt: string;
+  prevHash?: string;
+  entryHash?: string;
 }
 
 interface StoredOtpChallenge {
@@ -282,6 +308,7 @@ interface DataStore {
   otpChallenges?: StoredOtpChallenge[];
   webauthnCredentials?: StoredWebAuthnCredential[];
   feedbacks?: StoredFeedback[];
+  securityConfig?: SecurityConfig;
   academicPasscodeHash?: string;
   academicPasscodeSalt?: string;
   adminPasscodeHash?: string;
@@ -506,59 +533,17 @@ function isPrivateOrLoopbackIp(ip: string): boolean {
 }
 
 function extractClientIp(req: Request): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (typeof forwarded === 'string' && forwarded.trim()) {
-    const parts = forwarded
-      .split(',')
-      .map((p) => normalizeIpCandidate(p))
-      .filter((p): p is string => Boolean(p));
-    const firstPublic = parts.find((p) => !isPrivateOrLoopbackIp(p));
-    if (firstPublic) return firstPublic;
-    if (parts[0]) return parts[0];
-  }
-  const reqIp = typeof req.ip === 'string' ? normalizeIpCandidate(req.ip) : null;
-  if (reqIp) return reqIp;
-  const sockIp = req.socket.remoteAddress ? normalizeIpCandidate(req.socket.remoteAddress) : null;
-  return sockIp || '127.0.0.1';
+  return ipSecurityService.extractTrustedClientIp(req);
 }
 
 function approximateLocationFromIp(ip: string, req?: Request): string {
-  if (isPrivateOrLoopbackIp(ip)) {
-    return 'Local / Private Network (Approximate)';
-  }
-  const proxyCity =
-    typeof req?.headers['x-appengine-city'] === 'string'
-      ? req.headers['x-appengine-city'].replace(/[^\w\s-]/g, '').trim().slice(0, 40)
-      : '';
-  const proxyCountry =
-    typeof req?.headers['x-appengine-country'] === 'string'
-      ? req.headers['x-appengine-country'].replace(/[^\w\s-]/g, '').trim().slice(0, 24)
-      : typeof req?.headers['cf-ipcountry'] === 'string'
-        ? req.headers['cf-ipcountry'].replace(/[^\w\s-]/g, '').trim().slice(0, 24)
-        : '';
-  if (proxyCity && proxyCountry && proxyCountry !== 'ZZ') {
-    return `${proxyCity}, ${proxyCountry} (Approximate)`;
-  }
-  if (proxyCountry && proxyCountry !== 'ZZ') {
-    return `${proxyCountry} (Approximate)`;
-  }
+  return ipSecurityService.assessConnection(ip, req).approxLocation;
+}
 
-  // Deterministic offline IP-prefix region approximation (never GPS/physical address)
-  if (ip.startsWith('203.0.113.')) return 'Singapore, SG (Approximate)';
-  if (ip.startsWith('198.51.100.')) return 'Frankfurt, DE (Approximate)';
-  if (ip.startsWith('192.0.2.')) return 'Ashburn, US (Approximate)';
-  if (ip.startsWith('8.8.') || ip.startsWith('1.1.')) return 'United States (Approximate)';
-
-  if (net.isIPv4(ip)) {
-    const firstOctet = Number(ip.split('.')[0]);
-    if (firstOctet >= 1 && firstOctet <= 56) return 'North America (Approximate)';
-    if (firstOctet >= 57 && firstOctet <= 95) return 'Europe (Approximate)';
-    if (firstOctet >= 96 && firstOctet <= 126) return 'Asia-Pacific (Approximate)';
-    if (firstOctet >= 128 && firstOctet <= 171) return 'North America / Global (Approximate)';
-    if (firstOctet >= 173 && firstOctet <= 191) return 'Americas (Approximate)';
-    if (firstOctet >= 192 && firstOctet <= 223) return 'Europe / Asia-Pacific (Approximate)';
-  }
-  return 'External Network (Approximate)';
+function normalizeAccountStatus(status: unknown): AccountStatus {
+  if (status === 'banned') return 'banned';
+  if (status === 'suspended') return 'suspended';
+  return 'active';
 }
 
 const SESSION_COOKIE_NAME = 'cc_session';
@@ -654,7 +639,7 @@ function sanitizeUser(user: StoredUser) {
     username: user.username,
     email: user.email,
     role: user.role || 'user',
-    status: user.status === 'suspended' ? 'suspended' : 'active',
+    status: normalizeAccountStatus(user.status),
     theme: user.theme === 'dark' ? 'dark' : 'light',
     authProvider: user.authProvider || 'local',
     emailVerified: user.emailVerified !== false,
@@ -815,13 +800,60 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
   const otpCircuitBreaker = new CircuitBreaker(4, 30_000);
   const startedAtMs = Date.now();
 
+  function hydrateSecurityConfig(raw?: Partial<SecurityConfig>): SecurityConfig {
+    const clampNum = (val: unknown, fallback: number, min: number, max: number) =>
+      typeof val === 'number' && Number.isFinite(val)
+        ? Math.min(max, Math.max(min, Math.round(val)))
+        : fallback;
+    return {
+      vpnElevatedRiskThreshold: clampNum(
+        raw?.vpnElevatedRiskThreshold,
+        DEFAULT_SECURITY_CONFIG.vpnElevatedRiskThreshold,
+        15,
+        85
+      ),
+      highRiskAlertThreshold: clampNum(
+        raw?.highRiskAlertThreshold,
+        DEFAULT_SECURITY_CONFIG.highRiskAlertThreshold,
+        40,
+        100
+      ),
+      authRateLimitPer15m: clampNum(
+        raw?.authRateLimitPer15m,
+        DEFAULT_SECURITY_CONFIG.authRateLimitPer15m,
+        5,
+        200
+      ),
+      adminMfaRequired:
+        typeof raw?.adminMfaRequired === 'boolean'
+          ? raw.adminMfaRequired
+          : DEFAULT_SECURITY_CONFIG.adminMfaRequired,
+      logRetentionDays: clampNum(
+        raw?.logRetentionDays,
+        DEFAULT_SECURITY_CONFIG.logRetentionDays,
+        7,
+        3650
+      ),
+      auditRetentionDays: clampNum(
+        raw?.auditRetentionDays,
+        DEFAULT_SECURITY_CONFIG.auditRetentionDays,
+        30,
+        3650
+      ),
+      allowRegistrationFromVpn:
+        typeof raw?.allowRegistrationFromVpn === 'boolean'
+          ? raw.allowRegistrationFromVpn
+          : DEFAULT_SECURITY_CONFIG.allowRegistrationFromVpn,
+    };
+  }
+
   function hydrateStoreShape(parsed: Partial<DataStore>): DataStore {
     return {
       users: Array.isArray(parsed.users)
         ? parsed.users.map((u) => ({
             ...u,
             role: u.role || 'user',
-            status: u.status === 'suspended' ? 'suspended' : 'active',
+            status: normalizeAccountStatus(u.status),
             theme: u.theme === 'dark' ? 'dark' : 'light',
             authProvider: u.authProvider || 'local',
           }))
@@ -839,6 +871,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
         ? parsed.webauthnCredentials
         : [],
       feedbacks: Array.isArray(parsed.feedbacks) ? parsed.feedbacks : [],
+      securityConfig: hydrateSecurityConfig(parsed.securityConfig),
       academicPasscodeHash: parsed.academicPasscodeHash,
       academicPasscodeSalt: parsed.academicPasscodeSalt,
       adminPasscodeHash: parsed.adminPasscodeHash,
@@ -894,14 +927,30 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     }
   }
 
-  function recordAuditLog(entry: Omit<StoredAdminAuditLog, 'id' | 'createdAt'>) {
+  function recordAuditLog(entry: Omit<StoredAdminAuditLog, 'id' | 'createdAt' | 'prevHash' | 'entryHash'>) {
+    const createdAt = new Date().toISOString();
+    const lastHashed = store.auditLogs.find((item) => typeof item.entryHash === 'string' && item.entryHash.length > 0);
+    const prevHash = lastHashed?.entryHash || 'GENESIS';
+    const entryHash = auditHashChain.computeEntryHash({
+      prevHash,
+      adminUserId: entry.adminUserId,
+      adminUsername: entry.adminUsername,
+      action: entry.action,
+      targetType: entry.targetType,
+      targetId: entry.targetId,
+      summary: entry.summary,
+      ipAddress: entry.ipAddress,
+      createdAt,
+    });
     store.auditLogs.unshift({
       id: crypto.randomUUID(),
-      createdAt: new Date().toISOString(),
+      createdAt,
       ...entry,
+      prevHash,
+      entryHash,
     });
-    if (store.auditLogs.length > 2000) {
-      store.auditLogs.length = 2000;
+    if (store.auditLogs.length > 5000) {
+      store.auditLogs.length = 5000;
     }
   }
 
@@ -911,13 +960,24 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       (s) => s.userId === user.id && new Date(s.expiresAt).getTime() >= nowMs
     ).length;
     const reportCount = store.reports.filter((r) => r.reportedUserId === user.id).length;
+    const userLogins = store.loginEvents.filter(
+      (l) => l.userId === user.id || l.identifier === user.username || l.identifier === user.email
+    );
+    const latestRiskScore = Math.max(
+      user.riskScore ?? 0,
+      userLogins.length > 0 ? Math.max(...userLogins.slice(0, 10).map((l) => l.riskScore ?? 0)) : 0
+    );
+    const securityAlertsCount = store.securityEvents.filter((e) => e.userId === user.id).length;
+    // Strictly safe operational metadata — never passwords, hashes, tokens, or message content
     return {
       id: user.id,
       fullName: user.fullName,
       username: user.username,
       email: user.email,
       role: user.role || 'user',
-      status: user.status === 'suspended' ? 'suspended' : 'active',
+      status: normalizeAccountStatus(user.status),
+      authProvider: user.authProvider || 'local',
+      emailVerified: user.emailVerified !== false,
       department: user.department,
       createdAt: user.createdAt,
       online: user.online,
@@ -925,6 +985,13 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       lastLoginAt: user.lastLoginAt || null,
       suspendedAt: user.suspendedAt || null,
       suspensionReason: user.suspensionReason || null,
+      bannedAt: user.bannedAt || null,
+      banReason: user.banReason || null,
+      registrationIp: user.registrationIp || null,
+      registrationApproxLocation: user.registrationApproxLocation || null,
+      registrationNetworkType: user.registrationNetworkType || null,
+      riskScore: latestRiskScore,
+      securityAlertsCount,
       activeSessionCount,
       reportCount,
       keyConfigured: Boolean(user.publicKeys?.ecdhPublicJwk && user.publicKeys?.ecdsaPublicJwk),
@@ -933,18 +1000,19 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
 
   const ipRateBuckets = new Map<string, RateLimitBucket>();
   const accountLocks = new Map<string, LoginLockState>();
-  const maxRequestsPerWindow = options.rateLimitMax ?? 25;
 
   function checkIpRateLimit(req: Request, res: Response, scope: string): boolean {
     const ip = extractClientIp(req);
     const key = `${scope}:${ip}`;
     const now = Date.now();
+    const effectiveLimit =
+      options.rateLimitMax ?? store.securityConfig?.authRateLimitPer15m ?? DEFAULT_SECURITY_CONFIG.authRateLimitPer15m;
     const bucket = ipRateBuckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       ipRateBuckets.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
       return true;
     }
-    if (bucket.count >= maxRequestsPerWindow) {
+    if (bucket.count >= effectiveLimit) {
       const retrySecs = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
       res.setHeader('Retry-After', String(retrySecs));
       recordSecurityEvent({
@@ -1016,13 +1084,16 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       res.status(401).json({ error: 'Account not found.' });
       return;
     }
-    if (user.status === 'suspended') {
+    if (user.status === 'suspended' || user.status === 'banned') {
       store.sessions = store.sessions.filter((s) => s.userId !== user.id);
       user.online = false;
       saveStore();
       if (authViaCookie) clearSessionCookie(req, res);
       res.status(403).json({
-        error: 'This account has been suspended. Contact an administrator for assistance.',
+        error:
+          user.status === 'banned'
+            ? 'This account has been permanently banned by an administrator.'
+            : 'This account has been suspended. Contact an administrator for assistance.',
       });
       return;
     }
@@ -1078,7 +1149,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
 
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  app.set('trust proxy', process.env.CRYPTOCHAT_TRUST_PROXY === '1' ? 1 : false);
   app.use(express.json({ limit: '4mb' }));
 
   const httpServer = http.createServer(app);
@@ -1150,7 +1221,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       return;
     }
     const authUser = store.users.find((u) => u.id === session.userId);
-    if (!authUser || authUser.status === 'suspended') {
+    if (!authUser || authUser.status === 'suspended' || authUser.status === 'banned') {
       socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
       socket.destroy();
       return;
@@ -1181,7 +1252,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
         const evType = parsed.type;
         if (evType === 'typing:start' || evType === 'typing:stop') {
           const freshUser = store.users.find((u) => u.id === userId);
-          if (!freshUser || freshUser.status === 'suspended') return;
+          if (!freshUser || freshUser.status === 'suspended' || freshUser.status === 'banned') return;
           if (!freshUser.accountSettings?.typingIndicators) return;
 
           const isTyping = evType === 'typing:start';
@@ -1225,7 +1296,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
           evType === 'call:ringing'
         ) {
           const freshUser = store.users.find((u) => u.id === userId);
-          if (!freshUser || freshUser.status === 'suspended') return;
+          if (!freshUser || freshUser.status === 'suspended' || freshUser.status === 'banned') return;
           const peerId = typeof parsed.peerId === 'string' ? parsed.peerId.trim() : '';
           if (!peerId || peerId === userId) return;
           const hasContact = store.contacts.some(
@@ -1447,6 +1518,37 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       }
     }
 
+    const clientIp = extractClientIp(req);
+    const rapidRegs = store.users.filter(
+      (u) =>
+        u.registrationIp === clientIp &&
+        Date.now() - new Date(u.createdAt).getTime() < 60 * 60 * 1000
+    ).length;
+    const intel = ipSecurityService.assessConnection(clientIp, req, {
+      rapidRegistrationsFromIp: rapidRegs + 1,
+      config: store.securityConfig,
+    });
+
+    if (
+      store.securityConfig?.allowRegistrationFromVpn === false &&
+      (intel.vpnDetected || intel.proxyDetected || intel.torDetected)
+    ) {
+      recordSecurityEvent({
+        type: 'vpn_registration_blocked',
+        severity: 'medium',
+        userId: null,
+        identifier: cleanUsername,
+        ipAddress: intel.ipAddress,
+        approxLocation: intel.approxLocation,
+        summary: `Registration paused for @${cleanUsername} due to active VPN/Proxy/Tor policy.`,
+      });
+      saveStore();
+      res.status(403).json({
+        error: 'New registrations from VPN, proxy, or Tor networks are temporarily restricted by administrator policy.',
+      });
+      return;
+    }
+
     const { hash, salt } = hashPassword(password);
     const now = new Date().toISOString();
     const serverFingerprint = computeKeyFingerprintServer(validEcdhJwk, validEcdsaJwk);
@@ -1467,6 +1569,11 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       online: false,
       lastSeenAt: now,
       lastLoginAt: null,
+      registrationIp: intel.ipAddress,
+      registrationApproxLocation: intel.approxLocation,
+      registrationNetworkType: intel.ipType,
+      riskScore: intel.riskScore,
+      securityAlertsCount: intel.riskLevel === 'low' ? 0 : 1,
       authProvider: 'local',
       publicKeys: {
         ecdhPublicJwk: validEcdhJwk,
@@ -1496,14 +1603,49 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     };
 
     store.users.push(newUser);
+    if (intel.vpnDetected || intel.proxyDetected || intel.torDetected || intel.riskLevel !== 'low') {
+      recordSecurityEvent({
+        type: intel.torDetected
+          ? 'tor_network_detected'
+          : intel.vpnDetected || intel.proxyDetected
+            ? 'vpn_proxy_detected'
+            : 'elevated_risk_registration',
+        severity: intel.riskLevel === 'high' ? 'high' : 'medium',
+        userId: newUser.id,
+        identifier: newUser.username,
+        ipAddress: intel.ipAddress,
+        approxLocation: intel.approxLocation,
+        summary: `Account @${newUser.username} registered with risk score ${intel.riskScore} (${intel.riskSignals.join('; ') || intel.ipType}).`,
+      });
+    }
     saveStore();
+
+    // Scoped single-use passkey enrollment token (10 min TTL).
+    // Strictly NOT a session token and NEVER accepted by requireAuth or chat routes.
+    const rawEnrollmentToken = crypto.randomBytes(32).toString('base64url');
+    passkeyEnrollmentTokens.set(hashToken(rawEnrollmentToken), {
+      userId: newUser.id,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+      used: false,
+    });
 
     // Separate account creation from authentication: do NOT issue a session or cookie on sign-up
     res.status(201).json({
       user: sanitizeUser(newUser),
       message: 'Account created successfully. Please sign in.',
+      passkeyEnrollmentToken: rawEnrollmentToken,
+      emailVerificationRequired: false,
     });
   });
+
+  const passkeyEnrollmentTokens = new Map<
+    string,
+    {
+      userId: string;
+      expiresAt: number;
+      used: boolean;
+    }
+  >();
 
   const webauthnChallenges = new Map<
     string,
@@ -1512,6 +1654,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       userId: string | null;
       rpId: string;
       purpose: 'register' | 'authenticate';
+      enrollmentTokenHash?: string;
       expiresAt: number;
     }
   >();
@@ -1529,7 +1672,6 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
   ): { rawToken: string; csrfToken: string } {
     const ua = parseUserAgent(req.headers['user-agent'] || '');
     const clientIp = extractClientIp(req);
-    const approxLocation = approximateLocationFromIp(clientIp, req);
     const now = new Date().toISOString();
 
     const priorSuccesses = store.loginEvents.filter(
@@ -1540,21 +1682,37 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     );
     const isNewDevice = priorSuccesses.length > 0 && !hasSeenDevice;
     const latestSuccess = priorSuccesses[0] || null;
-    const locationChangedOnNewDevice =
-      Boolean(isNewDevice && latestSuccess && latestSuccess.approxLocation !== approxLocation);
+    const distinctRecentIps = new Set(
+      [clientIp, ...priorSuccesses.slice(0, 12).map((ev) => ev.ipAddress)]
+    ).size;
 
-    const unusualReasons: string[] = [];
-    if ((meta.priorFailures ?? 0) >= 3) {
-      unusualReasons.push(`Followed ${meta.priorFailures} failed attempts`);
-    }
-    if (locationChangedOnNewDevice) {
-      unusualReasons.push('New device from a different approximate region');
-    }
-    const isUnusual = unusualReasons.length > 0;
+    const previewGeo = ipSecurityService.assessConnection(clientIp, req, {
+      config: store.securityConfig,
+    });
+    const locationChangedOnNewDevice = Boolean(
+      isNewDevice && latestSuccess && latestSuccess.approxLocation !== previewGeo.approxLocation
+    );
+    const intel = ipSecurityService.assessConnection(clientIp, req, {
+      priorFailures: meta.priorFailures ?? 0,
+      distinctRecentIps,
+      locationChanged: locationChangedOnNewDevice,
+      config: store.securityConfig,
+    });
+    const approxLocation = intel.approxLocation;
+
+    const unusualReasons: string[] = [...intel.riskSignals];
+    const isUnusual =
+      intel.riskLevel !== 'low' ||
+      (meta.priorFailures ?? 0) >= 3 ||
+      locationChangedOnNewDevice ||
+      intel.vpnDetected ||
+      intel.proxyDetected ||
+      intel.torDetected;
 
     user.online = true;
     user.lastSeenAt = now;
     user.lastLoginAt = now;
+    user.riskScore = Math.max(user.riskScore ?? 0, intel.riskScore);
 
     const rawToken = crypto.randomBytes(32).toString('hex');
     const csrfToken = crypto.randomBytes(32).toString('hex');
@@ -1591,19 +1749,34 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       isNewDevice,
       isUnusual,
       unusualReason: unusualReasons.length > 0 ? unusualReasons.join('; ') : null,
+      ipType: intel.ipType,
+      isp: intel.isp,
+      riskScore: intel.riskScore,
+      riskLevel: intel.riskLevel,
+      riskSignals: intel.riskSignals,
+      vpnDetected: intel.vpnDetected,
+      proxyDetected: intel.proxyDetected,
+      torDetected: intel.torDetected,
       createdAt: now,
     });
 
     if (isNewDevice || isUnusual) {
+      user.securityAlertsCount = (user.securityAlertsCount ?? 0) + 1;
       recordSecurityEvent({
-        type: isUnusual ? 'unusual_login_pattern' : 'new_device_login',
-        severity: isUnusual ? 'medium' : 'low',
+        type: intel.torDetected
+          ? 'tor_network_detected'
+          : intel.vpnDetected || intel.proxyDetected
+            ? 'vpn_proxy_detected'
+            : isUnusual
+              ? 'unusual_login_pattern'
+              : 'new_device_login',
+        severity: intel.riskLevel === 'high' ? 'high' : isUnusual ? 'medium' : 'low',
         userId: user.id,
         identifier: user.username,
         ipAddress: clientIp,
         approxLocation,
         summary: isUnusual
-          ? `Unusual sign-in (${meta.methodLabel}) for @${user.username}: ${unusualReasons.join('; ')}.`
+          ? `Risk score ${intel.riskScore} sign-in (${meta.methodLabel}) for @${user.username}: ${unusualReasons.join('; ')}.`
           : `New device detected (${meta.methodLabel}) for @${user.username} (${ua.browser} on ${ua.os}).`,
       });
     }
@@ -1777,16 +1950,17 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
         }
       }
 
-      if (user && user.status === 'suspended') {
+      if (user && (user.status === 'suspended' || user.status === 'banned')) {
         const clientIp = extractClientIp(req);
+        const blockedLabel = user.status === 'banned' ? 'banned' : 'suspended';
         recordSecurityEvent({
-          type: 'suspended_login_attempt',
-          severity: 'medium',
+          type: user.status === 'banned' ? 'banned_login_attempt' : 'suspended_login_attempt',
+          severity: user.status === 'banned' ? 'high' : 'medium',
           userId: user.id,
           identifier: user.username,
           ipAddress: clientIp,
           approxLocation: approximateLocationFromIp(clientIp, req),
-          summary: `Blocked Google sign-in attempt for suspended account @${user.username}.`,
+          summary: `Blocked Google sign-in attempt for ${blockedLabel} account @${user.username}.`,
         });
         saveStore();
         res
@@ -1795,13 +1969,19 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
           .send(
             renderOAuthCallbackHtml(
               false,
-              'This account has been suspended. Contact an administrator for assistance.'
+              user.status === 'banned'
+                ? 'This account has been permanently banned by an administrator.'
+                : 'This account has been suspended. Contact an administrator for assistance.'
             )
           );
         return;
       }
 
       if (!user) {
+        const regIp = extractClientIp(req);
+        const regIntel = ipSecurityService.assessConnection(regIp, req, {
+          config: store.securityConfig,
+        });
         const baseSlug =
           rawEmail
             .split('@')[0]
@@ -1836,6 +2016,11 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
           online: true,
           lastSeenAt: now,
           lastLoginAt: now,
+          registrationIp: regIntel.ipAddress,
+          registrationApproxLocation: regIntel.approxLocation,
+          registrationNetworkType: regIntel.ipType,
+          riskScore: regIntel.riskScore,
+          securityAlertsCount: regIntel.riskLevel === 'low' ? 0 : 1,
           publicKeys: {
             ecdhPublicJwk: null,
             ecdsaPublicJwk: null,
@@ -2085,36 +2270,50 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       return;
     }
 
-    if (user.status === 'suspended') {
+    if (user.status === 'suspended' || user.status === 'banned') {
+      const blockedIntel = ipSecurityService.assessConnection(clientIp, req, {
+        config: store.securityConfig,
+      });
+      const isBanned = user.status === 'banned';
       recordLoginAttempt({
         userId: user.id,
         identifier: cleanIdentifier,
         username: user.username,
         email: user.email,
         ipAddress: clientIp,
-        approxLocation,
+        approxLocation: blockedIntel.approxLocation,
         browser: ua.browser,
         os: ua.os,
         deviceType: ua.deviceType,
         status: 'failed',
-        failureReason: 'account_suspended',
+        failureReason: isBanned ? 'account_banned' : 'account_suspended',
         isNewDevice: false,
         isUnusual: true,
-        unusualReason: 'Sign-in attempt on suspended account',
+        unusualReason: isBanned ? 'Sign-in attempt on banned account' : 'Sign-in attempt on suspended account',
+        ipType: blockedIntel.ipType,
+        isp: blockedIntel.isp,
+        riskScore: Math.max(blockedIntel.riskScore, isBanned ? 85 : 55),
+        riskLevel: isBanned ? 'high' : 'medium',
+        riskSignals: blockedIntel.riskSignals,
+        vpnDetected: blockedIntel.vpnDetected,
+        proxyDetected: blockedIntel.proxyDetected,
+        torDetected: blockedIntel.torDetected,
         createdAt: now,
       });
       recordSecurityEvent({
-        type: 'suspended_login_attempt',
-        severity: 'medium',
+        type: isBanned ? 'banned_login_attempt' : 'suspended_login_attempt',
+        severity: isBanned ? 'high' : 'medium',
         userId: user.id,
         identifier: user.username,
         ipAddress: clientIp,
-        approxLocation,
-        summary: `Blocked sign-in attempt for suspended account @${user.username}.`,
+        approxLocation: blockedIntel.approxLocation,
+        summary: `Blocked sign-in attempt for ${isBanned ? 'banned' : 'suspended'} account @${user.username}.`,
       });
       saveStore();
       res.status(403).json({
-        error: 'This account has been suspended. Contact an administrator for assistance.',
+        error: isBanned
+          ? 'This account has been permanently banned by an administrator.'
+          : 'This account has been suspended. Contact an administrator for assistance.',
       });
       return;
     }
@@ -2255,11 +2454,14 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     }
 
     const user = store.users.find((u) => u.id === challenge.userId);
-    if (!user || user.status === 'suspended') {
+    if (!user || user.status === 'suspended' || user.status === 'banned') {
       challenge.consumed = true;
       saveStore();
       res.status(403).json({
-        error: 'This account has been suspended or is no longer available.',
+        error:
+          user?.status === 'banned'
+            ? 'This account has been permanently banned.'
+            : 'This account has been suspended or is no longer available.',
       });
       return;
     }
@@ -2300,7 +2502,9 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       return;
     }
 
-    const user = store.users.find((u) => u.id === prevChallenge.userId && u.status !== 'suspended');
+    const user = store.users.find(
+      (u) => u.id === prevChallenge.userId && u.status !== 'suspended' && u.status !== 'banned'
+    );
     if (!user) {
       res.status(403).json({ error: 'Account unavailable.' });
       return;
@@ -2349,9 +2553,89 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
   });
 
   // WebAuthn / Face ID Passkey Registration & Verification
+  function normalizeHostname(raw: string): string {
+    const trimmed = raw.trim().toLowerCase();
+    if (!trimmed) return 'localhost';
+    if (trimmed.startsWith('[')) {
+      const end = trimmed.indexOf(']');
+      return end > 1 ? trimmed.slice(1, end) : 'localhost';
+    }
+    const hostOnly = trimmed.split(':')[0].replace(/\.$/, '');
+    return /^[a-z0-9.-]+$/.test(hostOnly) ? hostOnly : 'localhost';
+  }
+
   function getRpIdForRequest(req: Request): string {
-    const rawHost = ((req.headers['x-forwarded-host'] as string) || req.headers.host || 'localhost').split(',')[0].trim();
-    return rawHost.split(':')[0] || 'localhost';
+    const explicitRpId = (process.env.CRYPTOCHAT_WEBAUTHN_RP_ID || '').trim();
+    if (explicitRpId) {
+      return normalizeHostname(explicitRpId);
+    }
+    const trustProxy = process.env.CRYPTOCHAT_TRUST_PROXY === '1';
+    const rawHost = (
+      (trustProxy ? (req.headers['x-forwarded-host'] as string) : '') ||
+      req.headers.host ||
+      'localhost'
+    )
+      .split(',')[0]
+      .trim();
+    return normalizeHostname(rawHost);
+  }
+
+  function isAllowedWebAuthnOrigin(origin: string | undefined, rpId: string): boolean {
+    if (!origin || typeof origin !== 'string') return false;
+    try {
+      const parsed = new URL(origin);
+      const originHost = normalizeHostname(parsed.hostname);
+      const isLocal = originHost === 'localhost' || originHost === '127.0.0.1' || originHost === '::1';
+      if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLocal)) {
+        return false;
+      }
+      return originHost === rpId;
+    } catch {
+      return false;
+    }
+  }
+
+  function resolveEnrollmentAuth(
+    req: Request
+  ): { user: StoredUser; enrollmentTokenHash?: string } | null {
+    // 1. Check active authenticated session cookie first (with CSRF validation)
+    const cookies = parseCookies(req.headers.cookie);
+    const sessionToken = cookies[SESSION_COOKIE_NAME] || '';
+    if (sessionToken.length >= 32) {
+      const session = store.sessions.find((s) => s.tokenHash === hashToken(sessionToken));
+      if (session && new Date(session.expiresAt).getTime() >= Date.now()) {
+        const csrfHeader = String(req.headers['x-csrf-token'] || '');
+        if (csrfHeader && hashToken(csrfHeader) === session.csrfTokenHash) {
+          const user = store.users.find(
+            (u) =>
+              u.id === session.userId &&
+              !u.isInteractiveStudyPeer &&
+              u.status !== 'suspended' &&
+              u.status !== 'banned'
+          );
+          if (user) return { user };
+        }
+      }
+    }
+
+    // 2. Fallback: scoped single-use post-signup enrollment token (NEVER valid as a chat session)
+    const rawEnroll = String(req.headers['x-enrollment-token'] || '').trim();
+    if (rawEnroll.length >= 32) {
+      const tokenHash = hashToken(rawEnroll);
+      const entry = passkeyEnrollmentTokens.get(tokenHash);
+      if (entry && !entry.used && entry.expiresAt > Date.now()) {
+        const user = store.users.find(
+          (u) =>
+            u.id === entry.userId &&
+            !u.isInteractiveStudyPeer &&
+            u.status !== 'suspended' &&
+            u.status !== 'banned'
+        );
+        if (user) return { user, enrollmentTokenHash: tokenHash };
+      }
+    }
+
+    return null;
   }
 
   app.get('/api/auth/webauthn/credentials', requireAuth, (req: AuthedRequest, res: Response) => {
@@ -2367,6 +2651,41 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     res.json({ credentials: creds });
   });
 
+  app.patch('/api/auth/webauthn/:id', requireAuth, (req: AuthedRequest, res: Response) => {
+    const existing = (store.webauthnCredentials || []).find(
+      (c) => c.id === req.params.id && c.userId === req.authUser!.id
+    );
+    if (!existing) {
+      res.status(404).json({ error: 'Biometric credential not found.' });
+      return;
+    }
+    const rawLabel = typeof req.body?.deviceLabel === 'string' ? req.body.deviceLabel.trim() : '';
+    if (rawLabel.length < 1 || rawLabel.length > 60) {
+      res.status(400).json({ error: 'Passkey name must be between 1 and 60 characters.' });
+      return;
+    }
+    existing.deviceLabel = rawLabel;
+    recordSecurityEvent({
+      type: 'passkey_renamed',
+      severity: 'low',
+      userId: req.authUser!.id,
+      identifier: req.authUser!.username,
+      ipAddress: extractClientIp(req),
+      approxLocation: 'Account settings',
+      summary: `Passkey renamed to "${rawLabel}".`,
+    });
+    saveStore();
+    res.json({
+      credential: {
+        id: existing.id,
+        credentialId: existing.credentialId,
+        deviceLabel: existing.deviceLabel,
+        createdAt: existing.createdAt,
+        lastUsedAt: existing.lastUsedAt,
+      },
+    });
+  });
+
   app.delete('/api/auth/webauthn/:id', requireAuth, (req: AuthedRequest, res: Response) => {
     const existing = (store.webauthnCredentials || []).find(
       (c) => c.id === req.params.id && c.userId === req.authUser!.id
@@ -2378,12 +2697,27 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     store.webauthnCredentials = (store.webauthnCredentials || []).filter(
       (c) => c.id !== existing.id
     );
+    recordSecurityEvent({
+      type: 'passkey_removed',
+      severity: 'low',
+      userId: req.authUser!.id,
+      identifier: req.authUser!.username,
+      ipAddress: extractClientIp(req),
+      approxLocation: 'Account settings',
+      summary: `Passkey "${existing.deviceLabel}" was removed from the account.`,
+    });
     saveStore();
     res.json({ ok: true });
   });
 
-  app.post('/api/auth/webauthn/register/options', requireAuth, (req: AuthedRequest, res: Response) => {
-    const user = req.authUser!;
+  app.post('/api/auth/webauthn/register/options', (req: Request, res: Response) => {
+    if (!checkIpRateLimit(req, res, 'webauthn-options')) return;
+    const authCtx = resolveEnrollmentAuth(req);
+    if (!authCtx) {
+      res.status(401).json({ error: 'Please sign in or restart account setup to enroll a passkey.' });
+      return;
+    }
+    const { user, enrollmentTokenHash } = authCtx;
     const rpId = getRpIdForRequest(req);
     const challenge = crypto.randomBytes(32).toString('base64url');
     const challengeId = crypto.randomUUID();
@@ -2392,6 +2726,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       userId: user.id,
       rpId,
       purpose: 'register',
+      enrollmentTokenHash,
       expiresAt: Date.now() + 2 * 60 * 1000,
     });
 
@@ -2409,8 +2744,11 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
           name: user.email,
           displayName: user.fullName,
         },
-        pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
-        timeout: 120000,
+        pubKeyCredParams: [
+          { type: 'public-key', alg: -7 }, // ES256 (Face ID / Touch ID / Android / modern keys)
+          { type: 'public-key', alg: -257 }, // RS256 (Windows Hello / legacy hardware keys)
+        ],
+        timeout: 60000,
         attestation: 'none',
         authenticatorSelection: {
           userVerification: 'preferred',
@@ -2421,17 +2759,24 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     });
   });
 
-  app.post('/api/auth/webauthn/register/verify', requireAuth, (req: AuthedRequest, res: Response) => {
-    const user = req.authUser!;
-    const { challengeId, credentialId, clientDataJSON, publicKeySpkiBase64, deviceLabel } =
+  app.post('/api/auth/webauthn/register/verify', (req: Request, res: Response) => {
+    if (!checkIpRateLimit(req, res, 'webauthn-verify')) return;
+    const authCtx = resolveEnrollmentAuth(req);
+    if (!authCtx) {
+      res.status(401).json({ error: 'Please sign in or restart account setup to enroll a passkey.' });
+      return;
+    }
+    const { user, enrollmentTokenHash } = authCtx;
+    const { challengeId, credentialId, clientDataJSON, authData, publicKeySpkiBase64, deviceLabel } =
       req.body ?? {};
     if (
       typeof challengeId !== 'string' ||
       typeof credentialId !== 'string' ||
       typeof clientDataJSON !== 'string' ||
+      typeof authData !== 'string' ||
       typeof publicKeySpkiBase64 !== 'string'
     ) {
-      res.status(400).json({ error: 'Complete biometric credential payload is required.' });
+      res.status(400).json({ error: 'Complete passkey registration payload is required.' });
       return;
     }
 
@@ -2443,7 +2788,14 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       challengeEntry.userId !== user.id ||
       challengeEntry.expiresAt <= Date.now()
     ) {
-      res.status(400).json({ error: 'Biometric enrollment challenge expired. Please try again.' });
+      res.status(400).json({ error: 'Passkey setup challenge expired. Please try again.' });
+      return;
+    }
+    if (
+      challengeEntry.enrollmentTokenHash &&
+      challengeEntry.enrollmentTokenHash !== enrollmentTokenHash
+    ) {
+      res.status(401).json({ error: 'Passkey setup token mismatch. Please try again.' });
       return;
     }
 
@@ -2455,20 +2807,41 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
         clientData.type !== 'webauthn.create' ||
         clientData.challenge !== challengeEntry.challenge
       ) {
-        res.status(400).json({ error: 'Biometric client challenge verification failed.' });
+        res.status(400).json({ error: 'Passkey challenge verification failed. Please try again.' });
         return;
       }
+      if (!isAllowedWebAuthnOrigin(clientData.origin, challengeEntry.rpId)) {
+        res.status(400).json({ error: 'Passkey origin verification failed for this domain.' });
+        return;
+      }
+
+      const authDataBuf = Buffer.from(authData, 'base64url');
+      if (authDataBuf.byteLength < 37) {
+        res.status(400).json({ error: 'Malformed passkey authenticator data.' });
+        return;
+      }
+      const expectedRpHash = crypto.createHash('sha256').update(challengeEntry.rpId).digest();
+      if (!crypto.timingSafeEqual(authDataBuf.subarray(0, 32), expectedRpHash)) {
+        res.status(400).json({ error: 'Passkey domain hash verification failed.' });
+        return;
+      }
+      const flags = authDataBuf[32];
+      if ((flags & 0x01) === 0) {
+        res.status(400).json({ error: 'User presence confirmation is required.' });
+        return;
+      }
+
       const keyObj = crypto.createPublicKey({
         key: Buffer.from(publicKeySpkiBase64, 'base64'),
         format: 'der',
         type: 'spki',
       });
-      if (keyObj.asymmetricKeyType !== 'ec') {
-        res.status(400).json({ error: 'Only ECDSA P-256 biometric credentials are supported.' });
+      if (keyObj.asymmetricKeyType !== 'ec' && keyObj.asymmetricKeyType !== 'rsa') {
+        res.status(400).json({ error: 'Only ES256 and RS256 passkey credentials are supported.' });
         return;
       }
     } catch {
-      res.status(400).json({ error: 'Malformed biometric public key.' });
+      res.status(400).json({ error: 'Malformed passkey public key or registration data.' });
       return;
     }
 
@@ -2481,7 +2854,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       (c) => c.credentialId === cleanCredId
     );
     if (existing) {
-      res.status(409).json({ error: 'This biometric passkey is already registered.' });
+      res.status(409).json({ error: 'This passkey is already registered.' });
       return;
     }
 
@@ -2500,6 +2873,23 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       lastUsedAt: null,
     };
     store.webauthnCredentials = [...(store.webauthnCredentials || []), record];
+
+    // Consume single-use enrollment token after successful registration
+    if (enrollmentTokenHash) {
+      const tokenEntry = passkeyEnrollmentTokens.get(enrollmentTokenHash);
+      if (tokenEntry) tokenEntry.used = true;
+      passkeyEnrollmentTokens.delete(enrollmentTokenHash);
+    }
+
+    recordSecurityEvent({
+      type: 'passkey_registered',
+      severity: 'low',
+      userId: user.id,
+      identifier: user.username,
+      ipAddress: extractClientIp(req),
+      approxLocation: enrollmentTokenHash ? 'Account setup' : 'Account settings',
+      summary: `Passkey "${record.deviceLabel}" was registered.`,
+    });
     saveStore();
 
     res.status(201).json({
@@ -2558,7 +2948,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       publicKey: {
         challenge,
         rpId,
-        timeout: 120000,
+        timeout: 60000,
         userVerification: 'preferred',
         allowCredentials,
       },
@@ -2577,7 +2967,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       typeof authenticatorData !== 'string' ||
       typeof signature !== 'string'
     ) {
-      res.status(400).json({ error: 'Complete biometric assertion is required.' });
+      res.status(400).json({ error: 'Complete passkey verification data is required.' });
       return;
     }
 
@@ -2588,7 +2978,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       challengeEntry.purpose !== 'authenticate' ||
       challengeEntry.expiresAt <= Date.now()
     ) {
-      res.status(401).json({ error: 'Biometric verification challenge expired or invalid.' });
+      res.status(401).json({ error: 'Passkey authentication could not be completed. Please try again.' });
       return;
     }
 
@@ -2596,17 +2986,17 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       (c) => c.credentialId === credentialId.trim()
     );
     if (!cred) {
-      res.status(401).json({ error: 'Unrecognized biometric passkey.' });
+      res.status(401).json({ error: 'No matching passkey was found for this account.' });
       return;
     }
     if (challengeEntry.userId && cred.userId !== challengeEntry.userId) {
-      res.status(403).json({ error: 'Passkey does not belong to the requested account.' });
+      res.status(403).json({ error: 'This passkey does not belong to the requested account.' });
       return;
     }
 
     const user = store.users.find((u) => u.id === cred.userId && !u.isInteractiveStudyPeer);
-    if (!user || user.status === 'suspended') {
-      res.status(403).json({ error: 'Account unavailable or suspended.' });
+    if (!user || user.status === 'suspended' || user.status === 'banned') {
+      res.status(403).json({ error: 'Account unavailable, suspended, or banned.' });
       return;
     }
 
@@ -2621,15 +3011,12 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
         clientData.type !== 'webauthn.get' ||
         clientData.challenge !== challengeEntry.challenge
       ) {
-        res.status(401).json({ error: 'Biometric challenge mismatch.' });
+        res.status(401).json({ error: 'Passkey authentication could not be completed. Please try again.' });
         return;
       }
-      if (clientData.origin) {
-        const originHost = new URL(clientData.origin).hostname;
-        if (originHost !== challengeEntry.rpId) {
-          res.status(401).json({ error: 'Biometric origin mismatch.' });
-          return;
-        }
+      if (!isAllowedWebAuthnOrigin(clientData.origin, challengeEntry.rpId)) {
+        res.status(401).json({ error: 'Passkey origin mismatch. Please sign in on the official HTTPS domain.' });
+        return;
       }
 
       const authDataBuf = Buffer.from(authenticatorData, 'base64url');
@@ -2639,7 +3026,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       }
       const expectedRpHash = crypto.createHash('sha256').update(challengeEntry.rpId).digest();
       if (!crypto.timingSafeEqual(authDataBuf.subarray(0, 32), expectedRpHash)) {
-        res.status(401).json({ error: 'RP ID hash verification failed.' });
+        res.status(401).json({ error: 'Passkey authentication could not be completed. Please try again.' });
         return;
       }
       const flags = authDataBuf[32];
@@ -2649,7 +3036,17 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       }
       const counter = authDataBuf.readUInt32BE(33);
       if ((cred.signCount > 0 || counter > 0) && counter <= cred.signCount) {
-        res.status(401).json({ error: 'Passkey counter validation failed.' });
+        recordSecurityEvent({
+          type: 'passkey_counter_anomaly',
+          severity: 'high',
+          userId: user.id,
+          identifier: user.username,
+          ipAddress: extractClientIp(req),
+          approxLocation: 'WebAuthn verification',
+          summary: `Passkey "${cred.deviceLabel}" rejected due to non-increasing signature counter.`,
+        });
+        saveStore();
+        res.status(401).json({ error: 'Passkey authentication could not be completed. Please try again.' });
         return;
       }
 
@@ -2661,21 +3058,31 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
         type: 'spki',
       });
       const sigBuf = Buffer.from(signature, 'base64url');
-      const sigValid = crypto.verify(
-        'sha256',
-        signedPayload,
-        { key: publicKeyObj, dsaEncoding: 'der' },
-        sigBuf
-      );
+      let sigValid = false;
+      if (publicKeyObj.asymmetricKeyType === 'ec') {
+        sigValid = crypto.verify(
+          'sha256',
+          signedPayload,
+          { key: publicKeyObj, dsaEncoding: 'der' },
+          sigBuf
+        );
+      } else if (publicKeyObj.asymmetricKeyType === 'rsa') {
+        sigValid = crypto.verify(
+          'sha256',
+          signedPayload,
+          { key: publicKeyObj, padding: crypto.constants.RSA_PKCS1_PADDING },
+          sigBuf
+        );
+      }
       if (!sigValid) {
-        res.status(401).json({ error: 'Biometric signature verification failed.' });
+        res.status(401).json({ error: 'Passkey authentication could not be completed. Please try again.' });
         return;
       }
 
       cred.signCount = counter;
       cred.lastUsedAt = new Date().toISOString();
     } catch {
-      res.status(401).json({ error: 'Unable to verify biometric credential.' });
+      res.status(401).json({ error: 'Passkey authentication could not be completed. Please try again.' });
       return;
     }
 
@@ -4499,22 +4906,39 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
 
   app.get('/api/admin/dashboard', requireAuth, requireAdmin, (_req: AuthedRequest, res: Response) => {
     const registeredUsers = store.users.filter((u) => !u.isInteractiveStudyPeer);
-    const activeUsers = registeredUsers.filter((u) => u.status !== 'suspended').length;
+    const activeUsers = registeredUsers.filter((u) => normalizeAccountStatus(u.status) === 'active').length;
     const suspendedUsers = registeredUsers.filter((u) => u.status === 'suspended').length;
+    const bannedUsers = registeredUsers.filter((u) => u.status === 'banned').length;
     const nowMs = Date.now();
+    const dayAgoMs = nowMs - 24 * 60 * 60 * 1000;
+    const newRegistrations24h = registeredUsers.filter(
+      (u) => new Date(u.createdAt).getTime() >= dayAgoMs
+    ).length;
     const realUserIds = new Set(registeredUsers.map((u) => u.id));
     const activeSessions = store.sessions.filter(
       (s) => realUserIds.has(s.userId) && new Date(s.expiresAt).getTime() >= nowMs
     ).length;
 
+    const serializedAll = registeredUsers.map(serializeAdminUser);
+    const riskThreshold = store.securityConfig?.vpnElevatedRiskThreshold ?? DEFAULT_SECURITY_CONFIG.vpnElevatedRiskThreshold;
+    const suspiciousAccounts = serializedAll.filter((u) => (u.riskScore ?? 0) >= riskThreshold).length;
+    const reportedUsers = new Set(store.reports.map((r) => r.reportedUserId)).size;
+
     const totalSuccessfulLogins = store.loginEvents.filter((l) => l.status === 'success').length;
     const totalFailedLogins = store.loginEvents.filter((l) => l.status === 'failed').length;
-    const pendingReports = store.reports.filter((r) => r.status === 'pending').length;
+    const flaggedConnectionsCount = store.loginEvents.filter(
+      (l) => l.isUnusual || l.vpnDetected || l.proxyDetected || l.torDetected || (l.riskScore ?? 0) >= riskThreshold
+    ).length;
+    const vpnProxyCount = store.loginEvents.filter(
+      (l) => l.vpnDetected || l.proxyDetected || l.torDetected
+    ).length;
+    const pendingReports = store.reports.filter(
+      (r) => r.status === 'pending' || r.status === 'under_review'
+    ).length;
 
-    const recentRegistrations = [...registeredUsers]
+    const recentRegistrations = [...serializedAll]
       .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
-      .slice(0, 6)
-      .map(serializeAdminUser);
+      .slice(0, 6);
 
     const recentSecurityEvents = store.securityEvents.slice(0, 8);
 
@@ -4549,6 +4973,12 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       totalUsers: registeredUsers.length,
       activeUsers,
       suspendedUsers,
+      bannedUsers,
+      newRegistrations24h,
+      suspiciousAccounts,
+      reportedUsers,
+      flaggedConnectionsCount,
+      vpnProxyCount,
       activeSessions,
       totalSuccessfulLogins,
       totalFailedLogins,
@@ -4565,12 +4995,13 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     const statusFilter = typeof req.query.status === 'string' ? req.query.status : 'all';
     const roleFilter = typeof req.query.role === 'string' ? req.query.role : 'all';
+    const riskFilter = typeof req.query.risk === 'string' ? req.query.risk : 'all';
     const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
     const limit = Math.min(50, Math.max(5, Number.parseInt(String(req.query.limit || '10'), 10) || 10));
 
     let list = store.users.filter((u) => !u.isInteractiveStudyPeer);
-    if (statusFilter === 'active' || statusFilter === 'suspended') {
-      list = list.filter((u) => (u.status || 'active') === statusFilter);
+    if (statusFilter === 'active' || statusFilter === 'suspended' || statusFilter === 'banned') {
+      list = list.filter((u) => normalizeAccountStatus(u.status) === statusFilter);
     }
     if (roleFilter === 'user' || roleFilter === 'academic_reviewer' || roleFilter === 'admin') {
       list = list.filter((u) => (u.role || 'user') === roleFilter);
@@ -4578,21 +5009,27 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     if (search) {
       list = list.filter(
         (u) =>
+          u.id.toLowerCase().includes(search) ||
           u.email.toLowerCase().includes(search) ||
           u.username.toLowerCase().includes(search) ||
           u.fullName.toLowerCase().includes(search)
       );
     }
 
-    list = [...list].sort(
-      (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
-    );
+    let serialized = [...list]
+      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+      .map(serializeAdminUser);
 
-    const total = list.length;
+    if (riskFilter === 'elevated') {
+      const threshold = store.securityConfig?.vpnElevatedRiskThreshold ?? DEFAULT_SECURITY_CONFIG.vpnElevatedRiskThreshold;
+      serialized = serialized.filter((u) => (u.riskScore ?? 0) >= threshold);
+    }
+
+    const total = serialized.length;
     const totalPages = Math.max(1, Math.ceil(total / limit));
     const safePage = Math.min(page, totalPages);
     const start = (safePage - 1) * limit;
-    const users = list.slice(start, start + limit).map(serializeAdminUser);
+    const users = serialized.slice(start, start + limit);
 
     res.json({ users, total, page: safePage, limit, totalPages });
   });
@@ -4608,32 +5045,322 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     const sessions = store.sessions
       .filter((s) => s.userId === target.id && new Date(s.expiresAt).getTime() >= nowMs)
       .sort((a, b) => new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime())
-      .map((s) => ({
-        id: s.id,
-        deviceName: s.deviceName,
-        browser: s.browser,
-        os: s.os,
-        ipAddress: s.ipAddress,
-        createdAt: s.createdAt,
-        lastActiveAt: s.lastActiveAt,
-      }));
+      .map((s) => {
+        const latestMatch = store.loginEvents.find(
+          (l) => l.userId === target.id && l.ipAddress === s.ipAddress
+        );
+        return {
+          id: s.id,
+          deviceName: s.deviceName,
+          browser: s.browser,
+          os: s.os,
+          ipAddress: s.ipAddress,
+          approxLocation: latestMatch?.approxLocation || approximateLocationFromIp(s.ipAddress),
+          ipType: latestMatch?.ipType || 'unknown',
+          riskScore: latestMatch?.riskScore ?? 0,
+          createdAt: s.createdAt,
+          lastActiveAt: s.lastActiveAt,
+          expiresAt: s.expiresAt,
+        };
+      });
     const loginHistory = store.loginEvents
       .filter((l) => l.userId === target.id || l.identifier === target.username || l.identifier === target.email)
-      .slice(0, 25);
+      .slice(0, 40);
+    const securityEvents = store.securityEvents
+      .filter((e) => e.userId === target.id || e.identifier === target.username)
+      .slice(0, 30);
+    const repeatReportCount = store.reports.filter((r) => r.reportedUserId === target.id).length;
     const reports = store.reports
       .filter((r) => r.reportedUserId === target.id)
       .map((r) => ({
         ...r,
-        reportedAccountStatus: target.status || 'active',
+        reportedAccountStatus: normalizeAccountStatus(target.status),
+        repeatReportCount,
       }));
+
+    recordAuditLog({
+      adminUserId: req.authUser!.id,
+      adminUsername: req.authUser!.username,
+      action: 'user_record_viewed',
+      targetType: 'user',
+      targetId: target.id,
+      targetLabel: `@${target.username}`,
+      summary: `Viewed security record metadata for @${target.username} (no message access).`,
+      ipAddress: extractClientIp(req),
+    });
+    saveStore();
 
     res.json({
       user: serializeAdminUser(target),
       sessions,
       loginHistory,
+      securityEvents,
       reports,
     });
   });
+
+  app.get('/api/admin/users/:id/export', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+    const target = store.users.find((u) => u.id === req.params.id && !u.isInteractiveStudyPeer);
+    if (!target) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    const format = req.query.format === 'json' ? 'json' : 'csv';
+    const userSummary = serializeAdminUser(target);
+    const loginHistory = store.loginEvents
+      .filter((l) => l.userId === target.id || l.identifier === target.username || l.identifier === target.email)
+      .slice(0, 200);
+    const reports = store.reports.filter((r) => r.reportedUserId === target.id);
+    const securityEvents = store.securityEvents
+      .filter((e) => e.userId === target.id || e.identifier === target.username)
+      .slice(0, 100);
+    const clientIp = extractClientIp(req);
+
+    recordAuditLog({
+      adminUserId: req.authUser!.id,
+      adminUsername: req.authUser!.username,
+      action: 'record_exported',
+      targetType: 'user',
+      targetId: target.id,
+      targetLabel: `@${target.username}`,
+      summary: `Exported ${format.toUpperCase()} security record for @${target.username} (no private messages or secrets).`,
+      ipAddress: clientIp,
+    });
+    saveStore();
+
+    if (format === 'json') {
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="cryptochat-security-${target.username}.json"`);
+      res.send(
+        JSON.stringify(
+          {
+            exportedAt: new Date().toISOString(),
+            disclaimer:
+              'IP-based locations are approximate network estimates and never represent exact physical addresses or verified VPN origin IPs. Private messages, attachments, passwords, and tokens are strictly excluded.',
+            user: userSummary,
+            loginHistory,
+            securityEvents,
+            reports,
+          },
+          null,
+          2
+        )
+      );
+      return;
+    }
+
+    const csv = safeCsvExporter.serialize(
+      [
+        'Record Type',
+        'Timestamp (UTC)',
+        'User ID',
+        'Username',
+        'Email',
+        'Status',
+        'IP Address',
+        'Approx Location (Not GPS)',
+        'Network Type',
+        'ISP / Label',
+        'Risk Score',
+        'VPN/Proxy/Tor',
+        'Browser / OS / Device',
+        'Details',
+      ],
+      [
+        [
+          'ACCOUNT_SUMMARY',
+          userSummary.createdAt,
+          userSummary.id,
+          userSummary.username,
+          userSummary.email,
+          userSummary.status,
+          userSummary.registrationIp || '',
+          userSummary.registrationApproxLocation || '',
+          userSummary.registrationNetworkType || '',
+          '',
+          userSummary.riskScore,
+          '',
+          '',
+          `Role=${userSummary.role}; Provider=${userSummary.authProvider}; EmailVerified=${userSummary.emailVerified}; Reports=${userSummary.reportCount}`,
+        ],
+        ...loginHistory.map((l) => [
+          `LOGIN_${l.status.toUpperCase()}`,
+          l.createdAt,
+          userSummary.id,
+          userSummary.username,
+          userSummary.email,
+          l.status,
+          l.ipAddress,
+          l.approxLocation,
+          l.ipType || 'unknown',
+          l.isp || '',
+          l.riskScore ?? 0,
+          [l.vpnDetected ? 'VPN' : '', l.proxyDetected ? 'Proxy' : '', l.torDetected ? 'Tor' : ''].filter(Boolean).join('|') || 'None',
+          `${l.browser} / ${l.os} / ${l.deviceType}`,
+          l.unusualReason || l.failureReason || '',
+        ]),
+        ...securityEvents.map((e) => [
+          'SECURITY_EVENT',
+          e.createdAt,
+          userSummary.id,
+          userSummary.username,
+          userSummary.email,
+          e.severity,
+          e.ipAddress,
+          e.approxLocation,
+          '',
+          '',
+          '',
+          '',
+          '',
+          `${e.type}: ${e.summary}`,
+        ]),
+        ...reports.map((r) => [
+          'FRAUD_REPORT',
+          r.createdAt,
+          userSummary.id,
+          userSummary.username,
+          userSummary.email,
+          r.status,
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          '',
+          `Category=${r.category}; Reporter=@${r.reporterUsername}; Reason=${r.reason}`,
+        ]),
+      ]
+    );
+
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="cryptochat-security-${target.username}.csv"`);
+    res.send(csv);
+  });
+
+  app.get('/api/admin/sessions', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const nowMs = Date.now();
+    const userMap = new Map(
+      store.users.filter((u) => !u.isInteractiveStudyPeer).map((u) => [u.id, u])
+    );
+
+    let list = store.sessions
+      .filter((s) => userMap.has(s.userId) && new Date(s.expiresAt).getTime() >= nowMs)
+      .sort((a, b) => new Date(b.lastActiveAt).getTime() - new Date(a.lastActiveAt).getTime())
+      .map((s) => {
+        const user = userMap.get(s.userId)!;
+        const latestMatch = store.loginEvents.find(
+          (l) => l.userId === s.userId && l.ipAddress === s.ipAddress
+        );
+        return {
+          id: s.id,
+          userId: user.id,
+          username: user.username,
+          fullName: user.fullName,
+          email: user.email,
+          userStatus: normalizeAccountStatus(user.status),
+          deviceName: s.deviceName,
+          browser: s.browser,
+          os: s.os,
+          ipAddress: s.ipAddress,
+          approxLocation: latestMatch?.approxLocation || approximateLocationFromIp(s.ipAddress),
+          ipType: latestMatch?.ipType || 'unknown',
+          isp: latestMatch?.isp || 'Unknown / Approximate',
+          riskScore: latestMatch?.riskScore ?? 0,
+          vpnDetected: Boolean(latestMatch?.vpnDetected),
+          proxyDetected: Boolean(latestMatch?.proxyDetected),
+          torDetected: Boolean(latestMatch?.torDetected),
+          createdAt: s.createdAt,
+          lastActiveAt: s.lastActiveAt,
+          expiresAt: s.expiresAt,
+        };
+      });
+
+    if (search) {
+      list = list.filter(
+        (s) =>
+          s.username.toLowerCase().includes(search) ||
+          s.email.toLowerCase().includes(search) ||
+          s.userId.toLowerCase().includes(search) ||
+          s.ipAddress.toLowerCase().includes(search) ||
+          s.browser.toLowerCase().includes(search) ||
+          s.os.toLowerCase().includes(search)
+      );
+    }
+
+    res.json({ sessions: list, total: list.length });
+  });
+
+  app.delete(
+    '/api/admin/users/:id/sessions/:sessionId',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res: Response) => {
+      const target = store.users.find((u) => u.id === req.params.id && !u.isInteractiveStudyPeer);
+      if (!target) {
+        res.status(404).json({ error: 'User account not found.' });
+        return;
+      }
+      const before = store.sessions.length;
+      store.sessions = store.sessions.filter(
+        (s) => !(s.userId === target.id && s.id === req.params.sessionId)
+      );
+      if (store.sessions.length === before) {
+        res.status(404).json({ error: 'Active session not found.' });
+        return;
+      }
+      recordAuditLog({
+        adminUserId: req.authUser!.id,
+        adminUsername: req.authUser!.username,
+        action: 'session_revoked',
+        targetType: 'session',
+        targetId: req.params.sessionId,
+        targetLabel: `@${target.username}`,
+        summary: `Terminated session ${req.params.sessionId.slice(0, 8)} for @${target.username}.`,
+        ipAddress: extractClientIp(req),
+      });
+      saveStore();
+      res.json({ ok: true });
+    }
+  );
+
+  app.post(
+    '/api/admin/users/:id/sessions/revoke-all',
+    requireAuth,
+    requireAdmin,
+    (req: AuthedRequest, res: Response) => {
+      const target = store.users.find((u) => u.id === req.params.id && !u.isInteractiveStudyPeer);
+      if (!target) {
+        res.status(404).json({ error: 'User account not found.' });
+        return;
+      }
+      const keepCurrentAdminSession =
+        target.id === req.authUser!.id ? req.authSession?.id : null;
+      const before = store.sessions.length;
+      store.sessions = store.sessions.filter((s) => {
+        if (s.userId !== target.id) return true;
+        return keepCurrentAdminSession ? s.id === keepCurrentAdminSession : false;
+      });
+      const revokedCount = before - store.sessions.length;
+      if (!keepCurrentAdminSession) {
+        target.online = false;
+      }
+      recordAuditLog({
+        adminUserId: req.authUser!.id,
+        adminUsername: req.authUser!.username,
+        action: 'sessions_revoked_all',
+        targetType: 'user',
+        targetId: target.id,
+        targetLabel: `@${target.username}`,
+        summary: `Terminated ${revokedCount} active session(s) for @${target.username}.`,
+        ipAddress: extractClientIp(req),
+      });
+      saveStore();
+      res.json({ ok: true, revokedCount });
+    }
+  );
 
   app.post(
     '/api/admin/users/:id/status',
@@ -4646,12 +5373,12 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
         return;
       }
       const { status, reason } = req.body ?? {};
-      if (status !== 'active' && status !== 'suspended') {
-        res.status(400).json({ error: 'Status must be active or suspended.' });
+      if (status !== 'active' && status !== 'suspended' && status !== 'banned') {
+        res.status(400).json({ error: 'Status must be active, suspended, or banned.' });
         return;
       }
-      if (target.id === req.authUser!.id && status === 'suspended') {
-        res.status(400).json({ error: 'You cannot suspend your own administrator account.' });
+      if (target.id === req.authUser!.id && (status === 'suspended' || status === 'banned')) {
+        res.status(400).json({ error: 'You cannot suspend or ban your own administrator account.' });
         return;
       }
 
@@ -4660,20 +5387,35 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       const cleanReason = typeof reason === 'string' ? reason.trim().slice(0, 240) : '';
 
       target.status = status;
-      if (status === 'suspended') {
+      if (status === 'banned') {
+        target.bannedAt = now;
+        target.banReason = cleanReason || 'Banned by administrator.';
+        target.suspendedAt = null;
+        target.suspensionReason = null;
+        target.online = false;
+        store.sessions = store.sessions.filter((s) => s.userId !== target.id);
+      } else if (status === 'suspended') {
         target.suspendedAt = now;
         target.suspensionReason = cleanReason || 'Suspended by administrator.';
+        target.bannedAt = null;
+        target.banReason = null;
         target.online = false;
-        // Immediately terminate all active sessions belonging to the suspended user
         store.sessions = store.sessions.filter((s) => s.userId !== target.id);
       } else {
         target.suspendedAt = null;
         target.suspensionReason = null;
+        target.bannedAt = null;
+        target.banReason = null;
       }
 
       recordSecurityEvent({
-        type: status === 'suspended' ? 'account_suspended' : 'account_activated',
-        severity: status === 'suspended' ? 'medium' : 'low',
+        type:
+          status === 'banned'
+            ? 'account_banned'
+            : status === 'suspended'
+              ? 'account_suspended'
+              : 'account_activated',
+        severity: status === 'banned' ? 'high' : status === 'suspended' ? 'medium' : 'low',
         userId: target.id,
         identifier: target.username,
         ipAddress: clientIp,
@@ -4683,14 +5425,21 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       recordAuditLog({
         adminUserId: req.authUser!.id,
         adminUsername: req.authUser!.username,
-        action: status === 'suspended' ? 'user_suspended' : 'user_activated',
+        action:
+          status === 'banned'
+            ? 'user_banned'
+            : status === 'suspended'
+              ? 'user_suspended'
+              : 'user_activated',
         targetType: 'user',
         targetId: target.id,
         targetLabel: `@${target.username}`,
         summary:
-          status === 'suspended'
-            ? `Suspended @${target.username}${cleanReason ? ` (${cleanReason})` : ''}.`
-            : `Reactivated @${target.username}.`,
+          status === 'banned'
+            ? `Banned @${target.username}${cleanReason ? ` (${cleanReason})` : ''}.`
+            : status === 'suspended'
+              ? `Suspended @${target.username}${cleanReason ? ` (${cleanReason})` : ''}.`
+              : `Restored @${target.username} to active status.`,
         ipAddress: clientIp,
       });
       saveStore();
@@ -4740,6 +5489,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
   app.get('/api/admin/logins', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
     const statusFilter = typeof req.query.status === 'string' ? req.query.status : 'all';
     const flaggedFilter = typeof req.query.flagged === 'string' ? req.query.flagged : 'all';
+    const riskLevelFilter = typeof req.query.riskLevel === 'string' ? req.query.riskLevel : 'all';
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     const fromDate = typeof req.query.fromDate === 'string' ? req.query.fromDate.trim() : '';
     const toDate = typeof req.query.toDate === 'string' ? req.query.toDate.trim() : '';
@@ -4754,6 +5504,11 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       list = list.filter((l) => l.isUnusual);
     } else if (flaggedFilter === 'new_device') {
       list = list.filter((l) => l.isNewDevice);
+    } else if (flaggedFilter === 'vpn_proxy_tor') {
+      list = list.filter((l) => l.vpnDetected || l.proxyDetected || l.torDetected);
+    }
+    if (riskLevelFilter === 'low' || riskLevelFilter === 'medium' || riskLevelFilter === 'high') {
+      list = list.filter((l) => (l.riskLevel || 'low') === riskLevelFilter);
     }
     if (fromDate) {
       list = list.filter((l) => l.createdAt.slice(0, 10) >= fromDate);
@@ -4769,6 +5524,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
           (l.username && l.username.toLowerCase().includes(search)) ||
           l.ipAddress.toLowerCase().includes(search) ||
           l.approxLocation.toLowerCase().includes(search) ||
+          (l.isp && l.isp.toLowerCase().includes(search)) ||
           l.browser.toLowerCase().includes(search)
       );
     }
@@ -4790,6 +5546,10 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
         failedCount: store.loginEvents.filter((l) => l.status === 'failed').length,
         unusualCount: store.loginEvents.filter((l) => l.isUnusual).length,
         newDeviceCount: store.loginEvents.filter((l) => l.isNewDevice).length,
+        vpnProxyTorCount: store.loginEvents.filter(
+          (l) => l.vpnDetected || l.proxyDetected || l.torDetected
+        ).length,
+        highRiskCount: store.loginEvents.filter((l) => l.riskLevel === 'high').length,
       },
     });
   });
@@ -4833,21 +5593,76 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     });
   });
 
+  app.get('/api/admin/reports/export', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+    const csv = safeCsvExporter.serialize(
+      [
+        'Report ID',
+        'Created At (UTC)',
+        'Status',
+        'Category',
+        'Reporter Username',
+        'Reported User ID',
+        'Reported Username',
+        'Reported Email',
+        'Repeat Report Count',
+        'Reason',
+        'Resolution Note',
+        'Reviewed By',
+        'Reviewed At',
+      ],
+      store.reports.map((r) => [
+        r.id,
+        r.createdAt,
+        r.status,
+        r.category,
+        r.reporterUsername,
+        r.reportedUserId,
+        r.reportedUsername,
+        r.reportedEmail,
+        store.reports.filter((other) => other.reportedUserId === r.reportedUserId).length,
+        r.reason,
+        r.resolutionNote || '',
+        r.reviewedByAdminUsername || '',
+        r.reviewedAt || '',
+      ])
+    );
+    recordAuditLog({
+      adminUserId: req.authUser!.id,
+      adminUsername: req.authUser!.username,
+      action: 'reports_exported',
+      targetType: 'report',
+      targetId: null,
+      targetLabel: 'All Reports',
+      summary: `Exported ${store.reports.length} fraud/safety report record(s) as CSV.`,
+      ipAddress: extractClientIp(req),
+    });
+    saveStore();
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="cryptochat-fraud-reports.csv"');
+    res.send(csv);
+  });
+
   app.get('/api/admin/reports', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
     const statusFilter = typeof req.query.status === 'string' ? req.query.status : 'all';
     const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
     const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
     const limit = Math.min(50, Math.max(5, Number.parseInt(String(req.query.limit || '12'), 10) || 12));
 
+    const countsByReported = new Map<string, number>();
+    for (const r of store.reports) {
+      countsByReported.set(r.reportedUserId, (countsByReported.get(r.reportedUserId) ?? 0) + 1);
+    }
+
     let list = store.reports.map((r) => {
       const targetUser = store.users.find((u) => u.id === r.reportedUserId);
       return {
         ...r,
-        reportedAccountStatus: targetUser?.status === 'suspended' ? 'suspended' : 'active',
+        reportedAccountStatus: normalizeAccountStatus(targetUser?.status),
+        repeatReportCount: countsByReported.get(r.reportedUserId) ?? 1,
       };
     });
 
-    if (['pending', 'reviewed', 'resolved'].includes(statusFilter)) {
+    if (['pending', 'under_review', 'reviewed', 'resolved', 'rejected'].includes(statusFilter)) {
       list = list.filter((r) => r.status === statusFilter);
     }
     if (search) {
@@ -4873,8 +5688,10 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       totalPages,
       counts: {
         pending: store.reports.filter((r) => r.status === 'pending').length,
+        under_review: store.reports.filter((r) => r.status === 'under_review').length,
         reviewed: store.reports.filter((r) => r.status === 'reviewed').length,
         resolved: store.reports.filter((r) => r.status === 'resolved').length,
+        rejected: store.reports.filter((r) => r.status === 'rejected').length,
       },
     });
   });
@@ -4889,9 +5706,9 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
         res.status(404).json({ error: 'Report not found.' });
         return;
       }
-      const { status, resolutionNote, suspendReportedUser } = req.body ?? {};
-      if (status !== 'pending' && status !== 'reviewed' && status !== 'resolved') {
-        res.status(400).json({ error: 'Report status must be pending, reviewed, or resolved.' });
+      const { status, resolutionNote, suspendReportedUser, banReportedUser } = req.body ?? {};
+      if (!['pending', 'under_review', 'reviewed', 'resolved', 'rejected'].includes(status)) {
+        res.status(400).json({ error: 'Invalid report status.' });
         return;
       }
 
@@ -4908,13 +5725,34 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       report.updatedAt = now;
 
       const targetUser = store.users.find((u) => u.id === report.reportedUserId);
-      if (suspendReportedUser === true && targetUser && targetUser.id !== req.authUser!.id) {
+      let actionNote = '';
+      if (banReportedUser === true && targetUser && targetUser.id !== req.authUser!.id) {
+        targetUser.status = 'banned';
+        targetUser.bannedAt = now;
+        targetUser.banReason =
+          report.resolutionNote || `Banned during review of report ${report.id.slice(0, 8)}.`;
+        targetUser.suspendedAt = null;
+        targetUser.suspensionReason = null;
+        targetUser.online = false;
+        store.sessions = store.sessions.filter((s) => s.userId !== targetUser.id);
+        actionNote = ' and banned account';
+        recordSecurityEvent({
+          type: 'account_banned',
+          severity: 'high',
+          userId: targetUser.id,
+          identifier: targetUser.username,
+          ipAddress: clientIp,
+          approxLocation: approximateLocationFromIp(clientIp, req),
+          summary: `Account @${targetUser.username} banned following report review by @${req.authUser!.username}.`,
+        });
+      } else if (suspendReportedUser === true && targetUser && targetUser.id !== req.authUser!.id) {
         targetUser.status = 'suspended';
         targetUser.suspendedAt = now;
         targetUser.suspensionReason =
           report.resolutionNote || `Suspended during review of report ${report.id.slice(0, 8)}.`;
         targetUser.online = false;
         store.sessions = store.sessions.filter((s) => s.userId !== targetUser.id);
+        actionNote = ' and suspended account';
         recordSecurityEvent({
           type: 'account_suspended',
           severity: 'medium',
@@ -4933,18 +5771,27 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
         targetType: 'report',
         targetId: report.id,
         targetLabel: `@${report.reportedUsername}`,
-        summary: `Marked report on @${report.reportedUsername} as ${status}${suspendReportedUser ? ' and suspended account' : ''}.`,
+        summary: `Marked report on @${report.reportedUsername} as ${status}${actionNote}.`,
         ipAddress: clientIp,
       });
       saveStore();
       res.json({
         report: {
           ...report,
-          reportedAccountStatus: targetUser?.status === 'suspended' ? 'suspended' : 'active',
+          reportedAccountStatus: normalizeAccountStatus(targetUser?.status),
+          repeatReportCount: store.reports.filter((r) => r.reportedUserId === report.reportedUserId).length,
         },
       });
     }
   );
+
+  app.get('/api/admin/audit-logs/verify', requireAuth, requireAdmin, (_req: AuthedRequest, res: Response) => {
+    const result = auditHashChain.verifyChain(store.auditLogs);
+    res.json({
+      ...result,
+      verifiedAt: new Date().toISOString(),
+    });
+  });
 
   app.get('/api/admin/audit-logs', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
     const page = Math.max(1, Number.parseInt(String(req.query.page || '1'), 10) || 1);
@@ -4961,6 +5808,65 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       limit,
       totalPages,
     });
+  });
+
+  app.get('/api/admin/config', requireAuth, requireAdmin, (_req: AuthedRequest, res: Response) => {
+    res.json({
+      config: hydrateSecurityConfig(store.securityConfig),
+    });
+  });
+
+  app.put('/api/admin/config', requireAuth, requireAdmin, (req: AuthedRequest, res: Response) => {
+    const body = req.body ?? {};
+    const nextConfig = hydrateSecurityConfig({
+      ...store.securityConfig,
+      vpnElevatedRiskThreshold:
+        typeof body.vpnElevatedRiskThreshold === 'number'
+          ? body.vpnElevatedRiskThreshold
+          : store.securityConfig?.vpnElevatedRiskThreshold,
+      highRiskAlertThreshold:
+        typeof body.highRiskAlertThreshold === 'number'
+          ? body.highRiskAlertThreshold
+          : store.securityConfig?.highRiskAlertThreshold,
+      authRateLimitPer15m:
+        typeof body.authRateLimitPer15m === 'number'
+          ? body.authRateLimitPer15m
+          : store.securityConfig?.authRateLimitPer15m,
+      adminMfaRequired:
+        typeof body.adminMfaRequired === 'boolean'
+          ? body.adminMfaRequired
+          : store.securityConfig?.adminMfaRequired,
+      logRetentionDays:
+        typeof body.logRetentionDays === 'number'
+          ? body.logRetentionDays
+          : store.securityConfig?.logRetentionDays,
+      auditRetentionDays:
+        typeof body.auditRetentionDays === 'number'
+          ? body.auditRetentionDays
+          : store.securityConfig?.auditRetentionDays,
+      allowRegistrationFromVpn:
+        typeof body.allowRegistrationFromVpn === 'boolean'
+          ? body.allowRegistrationFromVpn
+          : store.securityConfig?.allowRegistrationFromVpn,
+    });
+
+    if (nextConfig.highRiskAlertThreshold <= nextConfig.vpnElevatedRiskThreshold) {
+      nextConfig.highRiskAlertThreshold = Math.min(100, nextConfig.vpnElevatedRiskThreshold + 15);
+    }
+
+    store.securityConfig = nextConfig;
+    recordAuditLog({
+      adminUserId: req.authUser!.id,
+      adminUsername: req.authUser!.username,
+      action: 'security_config_updated',
+      targetType: 'system',
+      targetId: 'security_config',
+      targetLabel: 'Security Policy',
+      summary: `Updated security policy (rateLimit=${nextConfig.authRateLimitPer15m}/15m, elevated>=${nextConfig.vpnElevatedRiskThreshold}, high>=${nextConfig.highRiskAlertThreshold}, logRetention=${nextConfig.logRetentionDays}d, auditRetention=${nextConfig.auditRetentionDays}d, allowVpnReg=${nextConfig.allowRegistrationFromVpn}).`,
+      ipAddress: extractClientIp(req),
+    });
+    saveStore();
+    res.json({ config: nextConfig });
   });
 
   // Experience Feedback (Liquid Rating — persisted server-side + mirrored to Firestore when Google signed in)
@@ -5085,6 +5991,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       store.otpChallenges = hydrated.otpChallenges;
       store.webauthnCredentials = hydrated.webauthnCredentials;
       store.feedbacks = hydrated.feedbacks;
+      store.securityConfig = hydrated.securityConfig;
 
       const clientIp = extractClientIp(req);
       recordAuditLog({
@@ -5145,6 +6052,26 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     for (const [k, v] of webauthnChallenges.entries()) {
       if (v.expiresAt <= nowMs) webauthnChallenges.delete(k);
     }
+    for (const [k, v] of passkeyEnrollmentTokens.entries()) {
+      if (v.used || v.expiresAt <= nowMs) passkeyEnrollmentTokens.delete(k);
+    }
+
+    const logCutoffMs =
+      nowMs - (store.securityConfig?.logRetentionDays ?? DEFAULT_SECURITY_CONFIG.logRetentionDays) * 24 * 60 * 60 * 1000;
+    const auditCutoffMs =
+      nowMs - (store.securityConfig?.auditRetentionDays ?? DEFAULT_SECURITY_CONFIG.auditRetentionDays) * 24 * 60 * 60 * 1000;
+
+    const beforeLogins = store.loginEvents.length;
+    store.loginEvents = store.loginEvents.filter((l) => new Date(l.createdAt).getTime() >= logCutoffMs);
+    if (store.loginEvents.length !== beforeLogins) changed = true;
+
+    const beforeSec = store.securityEvents.length;
+    store.securityEvents = store.securityEvents.filter((e) => new Date(e.createdAt).getTime() >= logCutoffMs);
+    if (store.securityEvents.length !== beforeSec) changed = true;
+
+    const beforeAudit = store.auditLogs.length;
+    store.auditLogs = store.auditLogs.filter((a) => new Date(a.createdAt).getTime() >= auditCutoffMs);
+    if (store.auditLogs.length !== beforeAudit) changed = true;
 
     if (changed) saveStore();
   }, 5 * 60 * 1000);

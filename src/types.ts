@@ -1,5 +1,5 @@
 export type UserRole = 'user' | 'academic_reviewer' | 'admin';
-export type AccountStatus = 'active' | 'suspended';
+export type AccountStatus = 'active' | 'suspended' | 'banned';
 export type ThemeMode = 'light' | 'dark';
 
 export interface PublicKeyBundle {
@@ -162,7 +162,58 @@ export type ReportCategory =
   | 'impersonation'
   | 'suspicious_activity'
   | 'other';
-export type ReportStatus = 'pending' | 'reviewed' | 'resolved';
+export type ReportStatus = 'pending' | 'under_review' | 'reviewed' | 'resolved' | 'rejected';
+
+export type IpNetworkType =
+  | 'private_local'
+  | 'residential_approx'
+  | 'datacenter'
+  | 'proxy_vpn'
+  | 'tor_exit'
+  | 'unknown';
+
+export type IpRiskLevel = 'low' | 'medium' | 'high';
+
+export interface SecurityConfig {
+  vpnElevatedRiskThreshold: number;
+  highRiskAlertThreshold: number;
+  authRateLimitPer15m: number;
+  adminMfaRequired: boolean;
+  logRetentionDays: number;
+  auditRetentionDays: number;
+  allowRegistrationFromVpn: boolean;
+}
+
+export interface GlobalSessionRecord {
+  id: string;
+  userId: string;
+  username: string;
+  fullName: string;
+  email: string;
+  userStatus: AccountStatus;
+  deviceName: string;
+  browser: string;
+  os: string;
+  ipAddress: string;
+  approxLocation: string;
+  ipType: IpNetworkType;
+  isp: string;
+  riskScore: number;
+  vpnDetected: boolean;
+  proxyDetected: boolean;
+  torDetected: boolean;
+  createdAt: string;
+  lastActiveAt: string;
+  expiresAt: string;
+}
+
+export interface AuditChainVerification {
+  valid: boolean;
+  checkedCount: number;
+  legacyCount: number;
+  brokenAtId: string | null;
+  verifiedAt: string;
+}
 
 export interface LoginActivityRecord {
   id: string;
@@ -180,6 +231,14 @@ export interface LoginActivityRecord {
   isNewDevice: boolean;
   isUnusual: boolean;
   unusualReason: string | null;
+  ipType?: IpNetworkType;
+  isp?: string;
+  riskScore?: number;
+  riskLevel?: IpRiskLevel;
+  riskSignals?: string[];
+  vpnDetected?: boolean;
+  proxyDetected?: boolean;
+  torDetected?: boolean;
   createdAt: string;
 }
 
@@ -205,6 +264,7 @@ export interface UserReportRecord {
   reportedFullName: string;
   reportedEmail: string;
   reportedAccountStatus: AccountStatus;
+  repeatReportCount?: number;
   category: ReportCategory;
   reason: string;
   status: ReportStatus;
@@ -227,6 +287,8 @@ export interface AdminAuditLogRecord {
   summary: string;
   ipAddress: string;
   createdAt: string;
+  prevHash?: string;
+  entryHash?: string;
 }
 
 export interface AdminUserSummary {
@@ -236,6 +298,8 @@ export interface AdminUserSummary {
   email: string;
   role: UserRole;
   status: AccountStatus;
+  authProvider?: 'local' | 'google';
+  emailVerified?: boolean;
   department: string;
   createdAt: string;
   online: boolean;
@@ -243,6 +307,13 @@ export interface AdminUserSummary {
   lastLoginAt: string | null;
   suspendedAt: string | null;
   suspensionReason: string | null;
+  bannedAt?: string | null;
+  banReason?: string | null;
+  registrationIp?: string | null;
+  registrationApproxLocation?: string | null;
+  registrationNetworkType?: IpNetworkType | null;
+  riskScore?: number;
+  securityAlertsCount?: number;
   activeSessionCount: number;
   reportCount: number;
   keyConfigured: boolean;
@@ -252,6 +323,12 @@ export interface AdminDashboardStats {
   totalUsers: number;
   activeUsers: number;
   suspendedUsers: number;
+  bannedUsers?: number;
+  newRegistrations24h?: number;
+  suspiciousAccounts?: number;
+  reportedUsers?: number;
+  flaggedConnectionsCount?: number;
+  vpnProxyCount?: number;
   activeSessions: number;
   totalSuccessfulLogins: number;
   totalFailedLogins: number;
@@ -344,8 +421,10 @@ export type AppRoute =
   | '/admin-access'
   | '/admin'
   | '/admin/users'
+  | '/admin/sessions'
   | '/admin/logins'
   | '/admin/security'
   | '/admin/reports'
+  | '/admin/config'
   | '/admin/profile'
   | '/states';

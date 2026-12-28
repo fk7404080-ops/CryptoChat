@@ -24,6 +24,8 @@ interface LoginsResponse {
     failedCount: number;
     unusualCount: number;
     newDeviceCount: number;
+    vpnProxyTorCount?: number;
+    highRiskCount?: number;
   };
 }
 
@@ -46,7 +48,10 @@ export const AdminLoginActivityPage: React.FC = () => {
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [statusFilter, setStatusFilter] = useState<'all' | 'success' | 'failed'>('all');
-  const [flaggedFilter, setFlaggedFilter] = useState<'all' | 'unusual' | 'new_device'>('all');
+  const [flaggedFilter, setFlaggedFilter] = useState<
+    'all' | 'unusual' | 'new_device' | 'vpn_proxy_tor'
+  >('all');
+  const [riskFilter, setRiskFilter] = useState<'all' | 'low' | 'medium' | 'high'>('all');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [searchInput, setSearchInput] = useState('');
@@ -69,6 +74,7 @@ export const AdminLoginActivityPage: React.FC = () => {
         limit: '15',
         status: statusFilter,
         flagged: flaggedFilter,
+        riskLevel: riskFilter,
       });
       if (fromDate) params.set('fromDate', fromDate);
       if (toDate) params.set('toDate', toDate);
@@ -88,7 +94,7 @@ export const AdminLoginActivityPage: React.FC = () => {
     } finally {
       setLoading(false);
     }
-  }, [apiFetch, flaggedFilter, fromDate, page, pushToast, search, statusFilter, toDate]);
+  }, [apiFetch, flaggedFilter, fromDate, page, pushToast, riskFilter, search, statusFilter, toDate]);
 
   useEffect(() => {
     loadLogs();
@@ -97,6 +103,7 @@ export const AdminLoginActivityPage: React.FC = () => {
   const clearFilters = () => {
     setStatusFilter('all');
     setFlaggedFilter('all');
+    setRiskFilter('all');
     setFromDate('');
     setToDate('');
     setSearchInput('');
@@ -151,9 +158,9 @@ export const AdminLoginActivityPage: React.FC = () => {
             </p>
           </div>
           <div className="p-4 rounded-xl bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-slate-800/90">
-            <p className="text-xs text-slate-500 dark:text-slate-400">Unusual / New Device</p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">VPN / Proxy / Tor</p>
             <p className="mt-1.5 font-display font-bold text-xl text-amber-700 dark:text-amber-400 tabular-nums">
-              {summary ? `${summary.unusualCount} / ${summary.newDeviceCount}` : '—'}
+              {summary ? `${summary.vpnProxyTorCount ?? 0} (${summary.highRiskCount ?? 0} high)` : '—'}
             </p>
           </div>
         </section>
@@ -181,14 +188,32 @@ export const AdminLoginActivityPage: React.FC = () => {
                 aria-label="Filter by activity flag"
                 value={flaggedFilter}
                 onChange={(e) => {
-                  setFlaggedFilter(e.target.value as 'all' | 'unusual' | 'new_device');
+                  setFlaggedFilter(
+                    e.target.value as 'all' | 'unusual' | 'new_device' | 'vpn_proxy_tor'
+                  );
                   setPage(1);
                 }}
                 className="min-h-[40px] px-3 py-2 rounded-xl bg-white dark:bg-[#070b16] border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:border-blue-500"
               >
                 <option value="all">All Patterns</option>
+                <option value="vpn_proxy_tor">VPN / Proxy / Tor Flagged</option>
                 <option value="unusual">Unusual Activity Only</option>
                 <option value="new_device">New Device Logins Only</option>
+              </select>
+
+              <select
+                aria-label="Filter by risk level"
+                value={riskFilter}
+                onChange={(e) => {
+                  setRiskFilter(e.target.value as 'all' | 'low' | 'medium' | 'high');
+                  setPage(1);
+                }}
+                className="min-h-[40px] px-3 py-2 rounded-xl bg-white dark:bg-[#070b16] border border-slate-200 dark:border-slate-800 text-xs font-medium text-slate-700 dark:text-slate-200 focus:outline-none focus:border-blue-500"
+              >
+                <option value="all">All Risk Levels</option>
+                <option value="high">High Risk</option>
+                <option value="medium">Medium Risk</option>
+                <option value="low">Low Risk</option>
               </select>
             </div>
 
@@ -238,7 +263,12 @@ export const AdminLoginActivityPage: React.FC = () => {
               />
             </div>
 
-            {(statusFilter !== 'all' || flaggedFilter !== 'all' || fromDate || toDate || searchInput) && (
+            {(statusFilter !== 'all' ||
+              flaggedFilter !== 'all' ||
+              riskFilter !== 'all' ||
+              fromDate ||
+              toDate ||
+              searchInput) && (
               <button
                 type="button"
                 onClick={clearFilters}
@@ -322,10 +352,20 @@ export const AdminLoginActivityPage: React.FC = () => {
                         )}
                       </td>
                       <td className="py-3 px-4 font-mono text-xs text-slate-700 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                        {ev.ipAddress}
+                        <p>{ev.ipAddress}</p>
+                        {(ev.torDetected || ev.vpnDetected || ev.proxyDetected) && (
+                          <p className="text-[10px] font-sans font-semibold text-amber-700 dark:text-amber-400 mt-0.5">
+                            {ev.torDetected ? 'Tor Exit' : ev.vpnDetected ? 'VPN / Anonymizer' : 'Proxy Relay'}
+                          </p>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-300">
-                        {ev.approxLocation}
+                        <p>{ev.approxLocation}</p>
+                        {ev.isp && (
+                          <p className="text-[11px] text-slate-500 mt-0.5">
+                            {ev.isp} · Score {ev.riskScore ?? 0}
+                          </p>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-xs text-slate-600 dark:text-slate-300">
                         <p>{ev.browser} · {ev.os}</p>

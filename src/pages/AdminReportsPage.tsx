@@ -8,12 +8,20 @@ import {
   ClipboardList,
   Loader2,
   ShieldCheck,
+  Download,
+  CheckCircle2,
+  AlertTriangle,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { AdminShell } from '../components/AdminShell';
 import { Modal } from '../components/UI';
 import { LiquidTabs } from '../components/LiquidTabs';
-import { AdminAuditLogRecord, ReportStatus, UserReportRecord } from '../types';
+import {
+  AdminAuditLogRecord,
+  AuditChainVerification,
+  ReportStatus,
+  UserReportRecord,
+} from '../types';
 
 interface ReportsResponse {
   reports: UserReportRecord[];
@@ -22,8 +30,10 @@ interface ReportsResponse {
   totalPages: number;
   counts: {
     pending: number;
+    under_review?: number;
     reviewed: number;
     resolved: number;
+    rejected?: number;
   };
 }
 
@@ -73,12 +83,15 @@ export const AdminReportsPage: React.FC = () => {
   const [auditPage, setAuditPage] = useState(1);
   const [auditTotalPages, setAuditTotalPages] = useState(1);
   const [auditLoading, setAuditLoading] = useState(false);
+  const [chainResult, setChainResult] = useState<AuditChainVerification | null>(null);
+  const [verifyingChain, setVerifyingChain] = useState(false);
 
   // Review Modal State
   const [reviewTarget, setReviewTarget] = useState<UserReportRecord | null>(null);
   const [nextStatus, setNextStatus] = useState<ReportStatus>('reviewed');
   const [resolutionNote, setResolutionNote] = useState('');
   const [suspendReportedUser, setSuspendReportedUser] = useState(false);
+  const [banReportedUser, setBanReportedUser] = useState(false);
   const [savingReview, setSavingReview] = useState(false);
 
   useEffect(() => {
@@ -148,9 +161,56 @@ export const AdminReportsPage: React.FC = () => {
 
   const openReviewModal = (report: UserReportRecord) => {
     setReviewTarget(report);
-    setNextStatus(report.status === 'pending' ? 'reviewed' : report.status);
+    setNextStatus(report.status === 'pending' ? 'under_review' : report.status);
     setResolutionNote(report.resolutionNote || '');
     setSuspendReportedUser(false);
+    setBanReportedUser(false);
+  };
+
+  const handleVerifyAuditChain = async () => {
+    setVerifyingChain(true);
+    try {
+      const res = await apiFetch<AuditChainVerification>('/api/admin/audit-logs/verify');
+      setChainResult(res);
+      pushToast({
+        variant: res.valid ? 'success' : 'error',
+        title: res.valid ? 'Audit hash chain verified' : 'Audit hash chain integrity mismatch',
+        description: res.valid
+          ? `Checked ${res.checkedCount} chained entr${res.checkedCount === 1 ? 'y' : 'ies'}.`
+          : `Integrity mismatch detected at entry ${res.brokenAtId}.`,
+      });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Verification failed',
+        description: err instanceof Error ? err.message : undefined,
+      });
+    } finally {
+      setVerifyingChain(false);
+    }
+  };
+
+  const handleExportReportsCsv = async () => {
+    try {
+      const res = await fetch('/api/admin/reports/export', { credentials: 'include' });
+      if (!res.ok) throw new Error('Unable to export reports.');
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'cryptochat-fraud-reports.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      pushToast({ variant: 'success', title: 'Reports exported as CSV' });
+    } catch (err) {
+      pushToast({
+        variant: 'error',
+        title: 'Export failed',
+        description: err instanceof Error ? err.message : undefined,
+      });
+    }
   };
 
   const handleSaveReview = async (e: React.FormEvent) => {
@@ -163,15 +223,18 @@ export const AdminReportsPage: React.FC = () => {
         body: JSON.stringify({
           status: nextStatus,
           resolutionNote,
-          suspendReportedUser,
+          suspendReportedUser: banReportedUser ? false : suspendReportedUser,
+          banReportedUser,
         }),
       });
       pushToast({
         variant: 'success',
-        title: `Report marked ${nextStatus}`,
-        description: suspendReportedUser
-          ? `Account @${reviewTarget.reportedUsername} was suspended and its sessions terminated.`
-          : undefined,
+        title: `Report marked ${nextStatus.replace(/_/g, ' ')}`,
+        description: banReportedUser
+          ? `Account @${reviewTarget.reportedUsername} was banned and its sessions terminated.`
+          : suspendReportedUser
+            ? `Account @${reviewTarget.reportedUsername} was suspended and its sessions terminated.`
+            : undefined,
       });
       setReviewTarget(null);
       await loadReports();
@@ -193,19 +256,41 @@ export const AdminReportsPage: React.FC = () => {
     <AdminShell
       title="Reports & Audit Log"
       actions={
-        <button
-          type="button"
-          onClick={() => (activeTab === 'reports' ? loadReports() : loadAuditLogs())}
-          disabled={activeTab === 'reports' ? reportsLoading : auditLoading}
-          className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0d1424] hover:bg-slate-50 dark:hover:bg-[#141d33] text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap"
-        >
-          <RefreshCw
-            className={`w-3.5 h-3.5 ${
-              (activeTab === 'reports' ? reportsLoading : auditLoading) ? 'animate-spin' : ''
-            }`}
-          />
-          <span>Refresh</span>
-        </button>
+        <div className="inline-flex items-center gap-2">
+          {activeTab === 'reports' ? (
+            <button
+              type="button"
+              onClick={handleExportReportsCsv}
+              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Export CSV</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={handleVerifyAuditChain}
+              disabled={verifyingChain}
+              className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>{verifyingChain ? 'Verifying…' : 'Verify Hash Chain'}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => (activeTab === 'reports' ? loadReports() : loadAuditLogs())}
+            disabled={activeTab === 'reports' ? reportsLoading : auditLoading}
+            className="px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0d1424] hover:bg-slate-50 dark:hover:bg-[#141d33] text-xs font-medium text-slate-700 dark:text-slate-200 inline-flex items-center gap-1.5 whitespace-nowrap"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${
+                (activeTab === 'reports' ? reportsLoading : auditLoading) ? 'animate-spin' : ''
+              }`}
+            />
+            <span>Refresh</span>
+          </button>
+        </div>
       }
     >
       <div className="space-y-5">
@@ -270,10 +355,12 @@ export const AdminReportsPage: React.FC = () => {
                   setReportPage(1);
                 }}
                 tabs={[
-                  { id: 'all', label: 'All Reports' },
+                  { id: 'all', label: 'All' },
                   { id: 'pending', label: 'Pending', badge: reportCounts?.pending },
+                  { id: 'under_review', label: 'Under Review' },
                   { id: 'reviewed', label: 'Reviewed' },
                   { id: 'resolved', label: 'Resolved' },
+                  { id: 'rejected', label: 'Rejected' },
                 ]}
               />
 
@@ -331,14 +418,25 @@ export const AdminReportsPage: React.FC = () => {
                               {rep.reportedEmail} ·{' '}
                               <span
                                 className={
-                                  rep.reportedAccountStatus === 'suspended'
-                                    ? 'text-rose-600 dark:text-rose-400 font-medium'
-                                    : 'text-emerald-700 dark:text-emerald-400'
+                                  rep.reportedAccountStatus === 'banned'
+                                    ? 'text-rose-700 dark:text-rose-400 font-medium'
+                                    : rep.reportedAccountStatus === 'suspended'
+                                      ? 'text-amber-700 dark:text-amber-400 font-medium'
+                                      : 'text-emerald-700 dark:text-emerald-400'
                                 }
                               >
-                                {rep.reportedAccountStatus === 'suspended' ? 'Suspended' : 'Active'}
+                                {rep.reportedAccountStatus === 'banned'
+                                  ? 'Banned'
+                                  : rep.reportedAccountStatus === 'suspended'
+                                    ? 'Suspended'
+                                    : 'Active'}
                               </span>
                             </p>
+                            {(rep.repeatReportCount ?? 1) > 1 && (
+                              <p className="text-[11px] font-medium text-amber-700 dark:text-amber-400 mt-0.5">
+                                Repeat offender: {rep.repeatReportCount} reports
+                              </p>
+                            )}
                           </td>
                           <td className="py-3 px-4 max-w-md">
                             <p className="text-xs font-medium text-slate-800 dark:text-slate-200">
@@ -423,62 +521,88 @@ export const AdminReportsPage: React.FC = () => {
           </>
         ) : (
           /* Administrative Audit Log Tab */
-          <section className="rounded-xl bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-slate-800/90 overflow-hidden">
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs sm:text-sm">
-                <thead>
-                  <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-[#0d1424]/60 text-xs">
-                    <th className="py-3 px-4 font-medium">Administrator</th>
-                    <th className="py-3 px-4 font-medium">Action</th>
-                    <th className="py-3 px-4 font-medium">Target</th>
-                    <th className="py-3 px-4 font-medium">Summary</th>
-                    <th className="py-3 px-4 font-medium">Source IP</th>
-                    <th className="py-3 px-4 font-medium text-right">Timestamp</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
-                  {auditLoading && auditLogs.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-10 text-center text-xs text-slate-500">
-                        Loading audit log…
-                      </td>
+          <div className="space-y-4">
+            {chainResult && (
+              <div
+                className={`px-4 py-3 rounded-xl border text-xs flex items-center gap-2.5 ${
+                  chainResult.valid
+                    ? 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-800 dark:text-emerald-200'
+                    : 'bg-rose-50 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900/60 text-rose-800 dark:text-rose-200'
+                }`}
+              >
+                {chainResult.valid ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                )}
+                <span>
+                  {chainResult.valid
+                    ? `SHA-256 hash chain valid across ${chainResult.checkedCount} chained audit entry/entries${chainResult.legacyCount > 0 ? ` (${chainResult.legacyCount} legacy entries)` : ''}.`
+                    : `Integrity mismatch detected at entry ${chainResult.brokenAtId}.`}
+                </span>
+              </div>
+            )}
+            <section className="rounded-xl bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-slate-800/90 overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs sm:text-sm">
+                  <thead>
+                    <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400 bg-slate-50/70 dark:bg-[#0d1424]/60 text-xs">
+                      <th className="py-3 px-4 font-medium">Administrator</th>
+                      <th className="py-3 px-4 font-medium">Action</th>
+                      <th className="py-3 px-4 font-medium">Target</th>
+                      <th className="py-3 px-4 font-medium">Summary</th>
+                      <th className="py-3 px-4 font-medium">Source IP / Hash</th>
+                      <th className="py-3 px-4 font-medium text-right">Timestamp</th>
                     </tr>
-                  ) : auditLogs.length === 0 ? (
-                    <tr>
-                      <td colSpan={6} className="py-10 text-center text-xs text-slate-500">
-                        No administrative actions recorded yet.
-                      </td>
-                    </tr>
-                  ) : (
-                    auditLogs.map((entry) => (
-                      <tr
-                        key={entry.id}
-                        className="hover:bg-slate-50 dark:hover:bg-[#0e1711] transition-colors"
-                      >
-                        <td className="py-3 px-4 text-xs font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                          @{entry.adminUsername}
-                        </td>
-                        <td className="py-3 px-4 text-xs font-mono text-blue-700 dark:text-blue-400 whitespace-nowrap">
-                          {entry.action}
-                        </td>
-                        <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                          {entry.targetLabel || entry.targetType}
-                        </td>
-                        <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-200 max-w-md leading-relaxed">
-                          {entry.summary}
-                        </td>
-                        <td className="py-3 px-4 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                          {entry.ipAddress}
-                        </td>
-                        <td className="py-3 px-4 text-right font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                          {formatDateTime(entry.createdAt)}
+                  </thead>
+                  <tbody className="divide-y divide-slate-200 dark:divide-slate-800/70">
+                    {auditLoading && auditLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-10 text-center text-xs text-slate-500">
+                          Loading audit log…
                         </td>
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
+                    ) : auditLogs.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-10 text-center text-xs text-slate-500">
+                          No administrative actions recorded yet.
+                        </td>
+                      </tr>
+                    ) : (
+                      auditLogs.map((entry) => (
+                        <tr
+                          key={entry.id}
+                          className="hover:bg-slate-50 dark:hover:bg-[#0e1711] transition-colors"
+                        >
+                          <td className="py-3 px-4 text-xs font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                            @{entry.adminUsername}
+                          </td>
+                          <td className="py-3 px-4 text-xs font-mono text-blue-700 dark:text-blue-400 whitespace-nowrap">
+                            {entry.action}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                            {entry.targetLabel || entry.targetType}
+                          </td>
+                          <td className="py-3 px-4 text-xs text-slate-700 dark:text-slate-200 max-w-md leading-relaxed">
+                            {entry.summary}
+                          </td>
+                          <td className="py-3 px-4 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                            <p>{entry.ipAddress}</p>
+                            {entry.entryHash && (
+                              <p className="text-[10px] text-slate-400">
+                                #{entry.entryHash.slice(0, 12)}
+                              </p>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-right font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                            {formatDateTime(entry.createdAt)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
 
             <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800/80 flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
               <span className="tabular-nums">
@@ -506,7 +630,8 @@ export const AdminReportsPage: React.FC = () => {
                 </button>
               </div>
             </div>
-          </section>
+            </section>
+          </div>
         )}
       </div>
 
@@ -537,8 +662,10 @@ export const AdminReportsPage: React.FC = () => {
                 className="w-full px-3.5 py-2.5 rounded-lg bg-white dark:bg-[#070b16] border border-slate-300 dark:border-slate-700/80 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-blue-500"
               >
                 <option value="pending">Pending</option>
+                <option value="under_review">Under Review</option>
                 <option value="reviewed">Reviewed</option>
                 <option value="resolved">Resolved</option>
+                <option value="rejected">Rejected</option>
               </select>
             </div>
 
@@ -561,19 +688,39 @@ export const AdminReportsPage: React.FC = () => {
             </div>
 
             {reviewTarget.reportedUserId !== currentUser?.id &&
-              reviewTarget.reportedAccountStatus !== 'suspended' && (
-                <label className="flex items-start gap-2.5 cursor-pointer select-none p-3 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/20">
-                  <input
-                    type="checkbox"
-                    checked={suspendReportedUser}
-                    onChange={(e) => setSuspendReportedUser(e.target.checked)}
-                    className="w-4 h-4 mt-0.5 rounded border-slate-300 dark:border-slate-700 text-rose-600 focus:ring-rose-500"
-                  />
-                  <span className="text-xs text-rose-800 dark:text-rose-200 leading-relaxed">
-                    Suspend <strong className="font-medium">@{reviewTarget.reportedUsername}</strong>{' '}
-                    immediately and terminate all active sessions
-                  </span>
-                </label>
+              reviewTarget.reportedAccountStatus !== 'banned' && (
+                <div className="space-y-2">
+                  {reviewTarget.reportedAccountStatus !== 'suspended' && (
+                    <label className="flex items-start gap-2.5 cursor-pointer select-none p-3 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/50 dark:bg-amber-950/20">
+                      <input
+                        type="checkbox"
+                        checked={suspendReportedUser}
+                        disabled={banReportedUser}
+                        onChange={(e) => setSuspendReportedUser(e.target.checked)}
+                        className="w-4 h-4 mt-0.5 rounded border-slate-300 dark:border-slate-700 text-amber-600 focus:ring-amber-500"
+                      />
+                      <span className="text-xs text-amber-800 dark:text-amber-200 leading-relaxed">
+                        Suspend <strong className="font-medium">@{reviewTarget.reportedUsername}</strong>{' '}
+                        immediately and terminate active sessions
+                      </span>
+                    </label>
+                  )}
+                  <label className="flex items-start gap-2.5 cursor-pointer select-none p-3 rounded-lg border border-rose-200 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/20">
+                    <input
+                      type="checkbox"
+                      checked={banReportedUser}
+                      onChange={(e) => {
+                        setBanReportedUser(e.target.checked);
+                        if (e.target.checked) setSuspendReportedUser(false);
+                      }}
+                      className="w-4 h-4 mt-0.5 rounded border-slate-300 dark:border-slate-700 text-rose-600 focus:ring-rose-500"
+                    />
+                    <span className="text-xs text-rose-800 dark:text-rose-200 leading-relaxed">
+                      Ban <strong className="font-medium">@{reviewTarget.reportedUsername}</strong>{' '}
+                      permanently and terminate all active sessions
+                    </span>
+                  </label>
+                </div>
               )}
 
             <div className="flex justify-end gap-3">
