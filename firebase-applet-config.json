@@ -1,8 +1,8 @@
 {
-  "apiKey": "AIzaSyC92DEroGGT0KzE2Bk85cCtLdr10DJPi3E",
-  "authDomain": "cryptochat-1912e.firebaseapp.com",
-  "projectId": "cryptochat-1912e",
-  "storageBucket": "cryptochat-1912e.firebasestorage.app",
-  "messagingSenderId": "1058455679966",
-  "appId": "1:1058455679966:web:1a3a94d1e70082d79fe34f"
+  "apiKey": "AIzaSyAkFdVhZgfNCJ2tF8eFBmTJjh8Ed0lInzs",
+  "authDomain": "crypto-chat-f3abe.firebaseapp.com",
+  "projectId": "crypto-chat-f3abe",
+  "appId": "1:482054566162:web:15f77f5e74dcf1138783cb",
+  "messagingSenderId": "482054566162",
+  "firestoreDatabaseId": "(default)"
 }

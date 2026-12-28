@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: crypto-chat
+    runtime: node
+    plan: free
+    buildCommand: npm install --include=dev && npm run build
+    startCommand: npm start
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CRYPTOCHAT_KEY_SECRET
+        generateValue: true
+      - key: CRYPTOCHAT_ADMIN_PASSCODE
+        generateValue: true
