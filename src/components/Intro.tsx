@@ -3,8 +3,20 @@ import { ArrowRight, Play } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { BrandMark } from './BrandMark';
 
-const INTRO_VIDEO_SRC =
+const INTRO_VIDEO_SRC_LANDSCAPE =
   '/assets/aistudio/CryptoChat___premium_phone_animation_and_typography_5cc5ac2c.mp4';
+// Portrait cut for phones so the phone mockup is not cropped by object-cover.
+const INTRO_VIDEO_SRC_PORTRAIT = '/assets/aistudio/CryptoChat_mobile_portrait.mp4';
+const PORTRAIT_QUERY = '(max-width: 767px), (orientation: portrait) and (max-width: 1024px)';
+
+function pickIntroVideoSrc(): string {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+    return INTRO_VIDEO_SRC_LANDSCAPE;
+  }
+  return window.matchMedia(PORTRAIT_QUERY).matches
+    ? INTRO_VIDEO_SRC_PORTRAIT
+    : INTRO_VIDEO_SRC_LANDSCAPE;
+}
 const INTRO_STORAGE_KEY = 'cc_intro_completed';
 const INTRO_SESSION_KEY = 'cc_intro_seen';
 const MIN_LOADING_MS = 550;
@@ -63,6 +75,7 @@ export const Intro: React.FC = () => {
     return isIntroEntryPath(window.location.pathname) ? 'video' : 'done';
   });
   const [videoReady, setVideoReady] = useState(false);
+  const [videoSrc] = useState<string>(() => pickIntroVideoSrc());
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
   const [exiting, setExiting] = useState(false);
 
@@ -219,7 +232,7 @@ export const Intro: React.FC = () => {
 
           <video
             ref={videoRef}
-            src={INTRO_VIDEO_SRC}
+            src={videoSrc}
             autoPlay
             muted
             loop

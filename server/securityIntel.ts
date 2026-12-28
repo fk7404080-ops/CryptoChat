@@ -92,7 +92,7 @@ export class IpSecurityService {
    * - When behind a proxy, selects the rightmost non-private hop (closest to our edge proxy).
    */
   extractTrustedClientIp(req: Request): string {
-    const trustProxyEnv = process.env.CRYPTOCHAT_TRUST_PROXY === '1';
+    const trustProxyEnv = isTrustProxyEnabled();
     const isBehindCloudProxy =
       trustProxyEnv || Boolean(req.headers['x-forwarded-proto'] === 'https' && req.headers['x-cloud-trace-context']);
 
@@ -449,6 +449,21 @@ export class SafeCsvExporter {
     const bodyLines = rows.map((row) => row.map((cell) => this.escapeCell(cell)).join(','));
     return [headerLine, ...bodyLines].join('\r\n');
   }
+}
+
+/**
+ * Single source of truth for "are we behind a reverse proxy we control?"
+ * - CRYPTOCHAT_TRUST_PROXY=1|true|yes turns it on, 0|false|no turns it off.
+ * - Render sets RENDER=true on every service, so we also trust the proxy there
+ *   even if the env var was left blank in the dashboard.
+ * Only enable this behind a proxy that overwrites X-Forwarded-For, otherwise
+ * clients can spoof their IP.
+ */
+export function isTrustProxyEnabled(): boolean {
+  const raw = (process.env.CRYPTOCHAT_TRUST_PROXY || '').trim().toLowerCase();
+  if (raw === '1' || raw === 'true' || raw === 'yes') return true;
+  if (raw === '0' || raw === 'false' || raw === 'no') return false;
+  return process.env.RENDER === 'true';
 }
 
 export const ipSecurityService = new IpSecurityService();
