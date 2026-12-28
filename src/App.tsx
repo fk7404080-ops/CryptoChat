@@ -331,7 +331,7 @@ export default function App() {
   return (
     <ErrorBoundary>
       <AppProvider>
-        {['/', '/login', '/register'].includes(window.location.pathname) && <Intro />}
+        <Intro />
         <Suspense
           fallback={
             <div className="min-h-screen bg-[var(--cc-canvas)] text-[var(--cc-text-secondary)] flex items-center justify-center">

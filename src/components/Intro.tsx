@@ -1,183 +1,305 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { makeLiquid } from '../lib/liquid';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { ArrowRight, Play } from 'lucide-react';
+import { useApp } from '../context/AppContext';
 import { BrandMark } from './BrandMark';
 
-const LENGTH = 7.8;
-const SEEN = 'cc_intro_seen';
-const LINES = '● ● ●\n~ $ cryptochat start\n✓ opening secure space\n✓ loading contacts\n✓ syncing chats\n➜ ready';
-const ROWS = [['NR', 'Nadia Rahman', 'See you then!'], ['PG', 'Project Group', 'Slides are ready'], ['SA', 'Sara Ahmed', 'Thanks! 🙌']];
+const INTRO_VIDEO_SRC =
+  '/assets/aistudio/CryptoChat___premium_phone_animation_and_typography_5cc5ac2c.mp4';
+const INTRO_STORAGE_KEY = 'cc_intro_completed';
+const INTRO_SESSION_KEY = 'cc_intro_seen';
+const MIN_LOADING_MS = 550;
+const AUTH_INIT_FAILSAFE_MS = 4000;
 
-const clamp = (x: number) => Math.max(0, Math.min(1, x));
-const ease = (x: number) => { x = clamp(x); return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
-const mix = (a: number, b: number, k: number) => a + (b - a) * k;
-const bump = (x: number) => Math.sin(clamp(x) * Math.PI);
+let introCompletedInMemory = false;
 
-/** Synthesised sound, so no audio files are needed. `from` is the intro time already passed. */
-export function playScore(ctx: BaseAudioContext, from = 0) {
-  const tone = (at: number, f0: number, f1: number, dur: number, vol: number, type: OscillatorType = 'sine') => {
-    if (at < from) return;
-    const start = ctx.currentTime + at - from;
-    const osc = ctx.createOscillator();
-    const gain = ctx.createGain();
-    osc.type = type;
-    osc.frequency.setValueAtTime(f0, start);
-    osc.frequency.exponentialRampToValueAtTime(f1, start + dur);
-    gain.gain.setValueAtTime(0.0001, start);
-    gain.gain.exponentialRampToValueAtTime(vol, start + 0.02);
-    gain.gain.exponentialRampToValueAtTime(0.0001, start + dur);
-    osc.connect(gain).connect(ctx.destination);
-    osc.start(start);
-    osc.stop(start + dur);
-  };
-  tone(0.02, 55, 110, 1.2, 0.3);                                      // rise
-  for (let t = 0.7; t < 2.4; t += 0.07) tone(t, 1900, 1400, 0.03, 0.04, 'square'); // typing
-  tone(2.6, 620, 90, 0.8, 0.22, 'triangle');                          // melt
-  tone(3.45, 880, 880, 0.35, 0.14);                                   // lock
-  tone(4.15, 90, 520, 0.9, 0.2, 'triangle');                          // stretch
-  [5.45, 5.75, 6.05].forEach((t, i) => tone(t, 660 + i * 165, 660 + i * 165, 0.25, 0.12)); // messages
-  [261.6, 329.6, 392, 523.2].forEach((f) => tone(6.4, f, f, 1.3, 0.09)); // final chord
+function hasCompletedIntro(): boolean {
+  if (introCompletedInMemory) return true;
+  try {
+    if (window.localStorage.getItem(INTRO_STORAGE_KEY) === '1') {
+      introCompletedInMemory = true;
+      return true;
+    }
+  } catch {
+    // Ignore restricted localStorage access
+  }
+  try {
+    if (window.sessionStorage.getItem(INTRO_SESSION_KEY) === '1') {
+      introCompletedInMemory = true;
+      return true;
+    }
+  } catch {
+    // Ignore restricted sessionStorage access
+  }
+  return false;
 }
 
-const skipByDefault = () => {
+function markIntroCompleted(): void {
+  introCompletedInMemory = true;
   try {
-    return sessionStorage.getItem(SEEN) === '1' || matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.localStorage.setItem(INTRO_STORAGE_KEY, '1');
   } catch {
-    return false;
+    // Ignore private mode / storage quota restrictions
   }
-};
+  try {
+    window.sessionStorage.setItem(INTRO_SESSION_KEY, '1');
+  } catch {
+    // Ignore private mode / storage restrictions
+  }
+}
+
+function isIntroEntryPath(pathname: string): boolean {
+  const normalized = pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname;
+  return normalized === '/' || normalized === '/login' || normalized === '/register';
+}
+
+type IntroPhase = 'video' | 'loading' | 'done';
 
 export const Intro: React.FC = () => {
-  const [done, setDone] = useState(skipByDefault);
-  const [sound, setSound] = useState(false);
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const stage = useRef<HTMLDivElement>(null);
-  const root = useRef<HTMLDivElement>(null);
-  const audio = useRef<AudioContext | null>(null);
-  const clock = useRef(0);
+  const { authInitializing, user, route, navigate } = useApp();
 
-  const finish = () => {
-    try { sessionStorage.setItem(SEEN, '1'); } catch { /* private mode */ }
-    setDone(true);
-  };
+  const [phase, setPhase] = useState<IntroPhase>(() => {
+    if (typeof window === 'undefined') return 'done';
+    if (hasCompletedIntro()) return 'done';
+    return isIntroEntryPath(window.location.pathname) ? 'video' : 'done';
+  });
+  const [videoReady, setVideoReady] = useState(false);
+  const [autoplayBlocked, setAutoplayBlocked] = useState(false);
+  const [exiting, setExiting] = useState(false);
 
-  const toggleSound = () => {
-    if (audio.current?.state === 'running') {
-      void audio.current.close();
-      audio.current = null;
-      setSound(false);
-      return;
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const loadingStartRef = useRef<number>(0);
+  const transitionedRef = useRef(false);
+  const completingRef = useRef(false);
+  const routeRef = useRef(route);
+  routeRef.current = route;
+
+  const stopAndReleaseVideo = useCallback(() => {
+    const el = videoRef.current;
+    if (!el) return;
+    try {
+      el.pause();
+      el.currentTime = 0;
+      el.removeAttribute('src');
+      el.load();
+    } catch {
+      // Ignore cleanup errors on already-detached nodes
     }
-    void audio.current?.close();
-    const ctx = new AudioContext();
-    audio.current = ctx;
-    void ctx.resume().then(() => { playScore(ctx, clock.current); setSound(true); }).catch(() => {});
+  }, []);
+
+  const handleSkipIntro = useCallback(() => {
+    if (transitionedRef.current) return;
+    transitionedRef.current = true;
+    stopAndReleaseVideo();
+    markIntroCompleted();
+    loadingStartRef.current = Date.now();
+    setPhase('loading');
+  }, [stopAndReleaseVideo]);
+
+  // Lock background scroll while intro or loading screen is visible
+  useEffect(() => {
+    if (phase === 'done') return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [phase]);
+
+  // Ensure muted autoplay starts smoothly and releases cleanly on unmount
+  useEffect(() => {
+    if (phase !== 'video') return;
+    const el = videoRef.current;
+    if (!el) return;
+
+    // Reinforce muted + inline attributes synchronously for iOS Safari / Chrome policies
+    el.defaultMuted = true;
+    el.muted = true;
+    el.playsInline = true;
+
+    let cancelled = false;
+    const attemptPlay = async () => {
+      try {
+        await el.play();
+        if (!cancelled) {
+          setAutoplayBlocked(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setAutoplayBlocked(true);
+        }
+      }
+    };
+
+    void attemptPlay();
+
+    return () => {
+      cancelled = true;
+      stopAndReleaseVideo();
+    };
+  }, [phase, stopAndReleaseVideo]);
+
+  // Keyboard accessibility: allow Escape to skip intro cleanly
+  useEffect(() => {
+    if (phase !== 'video') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        handleSkipIntro();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [phase, handleSkipIntro]);
+
+  // Loading phase: wait until app auth initialization completes (with smooth brief transition)
+  useEffect(() => {
+    if (phase !== 'loading' || completingRef.current) return;
+
+    let cancelled = false;
+    let delayTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const completeLoading = () => {
+      if (cancelled || completingRef.current) return;
+      completingRef.current = true;
+      const currentRoute = routeRef.current;
+      if (!user) {
+        if (currentRoute !== '/login') {
+          navigate('/login', { replace: true });
+        }
+      } else if (currentRoute === '/' || currentRoute === '/login' || currentRoute === '/register') {
+        navigate('/dashboard', { replace: true });
+      }
+      setExiting(true);
+      setTimeout(() => {
+        setPhase('done');
+      }, 240);
+    };
+
+    const elapsed = Date.now() - loadingStartRef.current;
+    const remainingMin = Math.max(0, MIN_LOADING_MS - elapsed);
+
+    delayTimer = setTimeout(completeLoading, authInitializing ? AUTH_INIT_FAILSAFE_MS : remainingMin);
+
+    return () => {
+      cancelled = true;
+      if (delayTimer) clearTimeout(delayTimer);
+    };
+  }, [phase, authInitializing, user, navigate]);
+
+  const handleManualPlay = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.muted = true;
+    void el
+      .play()
+      .then(() => setAutoplayBlocked(false))
+      .catch(() => {});
   };
 
-  useEffect(() => {
-    if (done) return;
-    const c = canvas.current!;
-    const ratio = Math.min(devicePixelRatio || 1, 1.5);
-    let unit = 1;
-    const fit = () => {
-      c.width = innerWidth * ratio;
-      c.height = innerHeight * ratio;
-      unit = Math.min(innerWidth / 620, innerHeight / 1080);
-      stage.current!.style.transform = `scale(${unit})`;
-    };
-    fit();
-    addEventListener('resize', fit);
-    const draw = makeLiquid(c);
-    if (!draw) { finish(); return; }
-
-    // Browsers block autoplay with sound until the visitor interacts, unless already allowed.
-    const ctx = new AudioContext();
-    audio.current = ctx;
-    void ctx.resume().then(() => { if (ctx.state === 'running') { playScore(ctx, clock.current); setSound(true); } }).catch(() => {});
-
-    const el = (name: string) => stage.current!.querySelector<HTMLElement>(`[data-i="${name}"]`)!;
-    const render = (t: number) => {
-      const a = ease(t / 0.8), b = ease((t - 2.6) / 0.85), m = ease((t - 4.15) / 1);
-      const pop = bump((t - 5.05) / 0.45) * 12;
-      draw({
-        t: t * 1.15,
-        w: mix(mix(270, 115, b), 200, m) * a + pop,
-        h: mix(mix(270, 115, b), 415, m) * a + pop,
-        r: mix(mix(64, 115, b), 72, m),
-        wobble: 3 * (1 - clamp((t - 5.1) / 0.4)) + 34 * bump((t - 2.45) / 1.15) + 30 * bump((t - 4) / 1.2),
-        dim: 0.72 * clamp((t - 0.55) / 0.3) * (1 - clamp((t - 2.45) / 0.25)),
-        unit: unit * ratio,
-      });
-      el('term').textContent = LINES.slice(0, Math.max(0, Math.floor((t - 0.65) * 62)));
-      el('term').style.opacity = String(1 - clamp((t - 2.4) / 0.25));
-      const lock = ease((t - 3.35) / 0.35) * (1 - clamp((t - 4.15) / 0.25));
-      el('lock').style.opacity = String(lock);
-      el('lock').style.transform = `scale(${0.5 + 0.5 * lock})`;
-      const screen = ease((t - 5.05) / 0.45);
-      el('screen').style.opacity = String(screen);
-      el('screen').querySelectorAll<HTMLElement>('[data-row]').forEach((row, i) => {
-        const q = ease((t - 5.45 - i * 0.3) / 0.35);
-        row.style.opacity = String(q);
-        row.style.transform = `translateY(${40 * (1 - q)}px)`;
-      });
-      ['ring1', 'ring2'].forEach((name, i) => {
-        const k = clamp((t - (i ? 5.05 : 3.35)) / 0.9);
-        el(name).style.opacity = String((1 - k) * (k > 0 ? 0.55 : 0));
-        el(name).style.transform = `scale(${1 + k * 4})`;
-      });
-      root.current!.style.opacity = String(1 - clamp((t - (LENGTH - 0.45)) / 0.45));
-    };
-
-    // `__introT` freezes the intro at a given second (used to record the video).
-    const fixed = (window as unknown as { __introT?: number }).__introT;
-    let start: number | undefined;
-    let frame = 0;
-    const loop = (now: number) => {
-      start ??= now;
-      const override = (window as unknown as { __introT?: number }).__introT;
-      clock.current = override ?? (now - start) / 1000;
-      render(clock.current);
-      if (override === undefined && clock.current >= LENGTH) finish();
-      else frame = requestAnimationFrame(loop);
-    };
-    render(fixed ?? 0);
-    frame = requestAnimationFrame(loop);
-    return () => {
-      cancelAnimationFrame(frame);
-      removeEventListener('resize', fit);
-      void audio.current?.close();
-      audio.current = null;
-    };
-  }, [done]);
-
-  if (done) return null;
-
-  const pill = 'absolute bottom-5 rounded-full border border-slate-200 bg-white/90 px-4 py-2 text-xs font-medium text-slate-600 shadow-sm hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600';
+  if (phase === 'done') {
+    return null;
+  }
 
   return (
-    <div ref={root} className="fixed inset-0 z-[100] overflow-hidden bg-[#fdfdfe]">
-      <canvas ref={canvas} aria-hidden="true" className="absolute inset-0 h-full w-full" />
-      <div ref={stage} aria-hidden="true" className="absolute left-1/2 top-1/2 h-0 w-0 origin-top-left">
-        <div data-i="ring1" className="absolute -left-[115px] -top-[115px] h-[230px] w-[230px] rounded-full border-2 border-blue-500 opacity-0" />
-        <div data-i="ring2" className="absolute -left-[115px] -top-[115px] h-[230px] w-[230px] rounded-full border-2 border-blue-500 opacity-0" />
-        <div data-i="term" className="absolute -left-[235px] -top-[235px] w-[470px] whitespace-pre font-mono text-[25px] leading-[2] text-white" />
-        <div data-i="lock" className="absolute -left-[55px] -top-[55px] opacity-0"><BrandMark className="h-[110px] w-[110px]" /></div>
-        <div data-i="screen" className="absolute -left-[186px] -top-[401px] h-[802px] w-[372px] overflow-hidden rounded-[58px] bg-[#eef2f7] text-slate-900 opacity-0">
-          <div className="absolute left-[126px] top-[13px] h-8 w-[120px] rounded-full bg-black" />
-          <div className="flex items-center gap-3 bg-white px-6 pb-5 pt-16 font-display text-[28px] font-extrabold">
-            <BrandMark className="h-11 w-11" />CryptoChat
-          </div>
-          {ROWS.map(([initials, name, text]) => (
-            <div key={name} data-row className="mx-4 mt-3.5 flex items-center gap-3.5 rounded-[20px] bg-white p-4">
-              <span className="grid h-[52px] w-[52px] place-items-center rounded-2xl bg-blue-600 font-bold text-white">{initials}</span>
-              <div><p className="text-xl font-bold">{name}</p><p className="text-base text-slate-500">{text}</p></div>
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={phase === 'video' ? 'CryptoChat welcome intro' : 'Loading CryptoChat'}
+      className={`fixed inset-0 z-[100] h-dvh w-screen overflow-hidden bg-[#050a18] transition-opacity duration-300 ${
+        exiting ? 'opacity-0 pointer-events-none' : 'opacity-100'
+      }`}
+    >
+      {phase === 'video' && (
+        <div className="relative h-full w-full overflow-hidden">
+          {/* Subtle branded backdrop while initial video frame decodes */}
+          {!videoReady && (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#050a18]">
+              <BrandMark className="h-12 w-12 animate-pulse opacity-80" />
             </div>
-          ))}
+          )}
+
+          <video
+            ref={videoRef}
+            src={INTRO_VIDEO_SRC}
+            autoPlay
+            muted
+            loop
+            playsInline
+            preload="auto"
+            disablePictureInPicture
+            controls={false}
+            controlsList="nodownload noplaybackrate"
+            aria-label="CryptoChat introductory showcase"
+            onCanPlay={() => setVideoReady(true)}
+            onPlaying={() => {
+              setVideoReady(true);
+              setAutoplayBlocked(false);
+            }}
+            onError={handleSkipIntro}
+            className="pointer-events-none block h-full w-full select-none object-cover object-center"
+          />
+
+          {/* Subtle top gradient so Skip Intro remains crisp across bright or dark frames */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-x-0 top-0 h-28 bg-gradient-to-b from-[#050a18]/55 via-[#050a18]/20 to-transparent"
+          />
+
+          {/* Fallback tap-to-play pill if a mobile browser strictly blocks muted autoplay */}
+          {autoplayBlocked && (
+            <button
+              type="button"
+              onClick={handleManualPlay}
+              className="absolute left-1/2 top-1/2 z-20 -translate-x-1/2 -translate-y-1/2 inline-flex items-center gap-2 rounded-full border border-white/25 bg-[#0d1424]/80 px-5 py-3 text-sm font-semibold text-white backdrop-blur-md shadow-xl transition-transform hover:scale-105 active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+            >
+              <Play className="h-4 w-4 fill-current text-blue-400" />
+              <span>Play Intro</span>
+            </button>
+          )}
+
+          {/* Skip Intro button in top-right corner */}
+          <button
+            type="button"
+            onClick={handleSkipIntro}
+            className="group absolute top-[max(1rem,env(safe-area-inset-top))] right-[max(1rem,env(safe-area-inset-right))] sm:top-[max(1.5rem,env(safe-area-inset-top))] sm:right-[max(1.5rem,env(safe-area-inset-right))] z-30 inline-flex h-11 items-center gap-2 rounded-full border border-white/25 bg-[#0d1424]/75 px-4 sm:px-5 text-xs sm:text-sm font-semibold tracking-tight text-white backdrop-blur-md shadow-[0_10px_30px_rgba(2,6,23,0.55)] transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-400/75 hover:bg-blue-600/85 hover:shadow-[0_14px_34px_rgba(37,99,235,0.45)] active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
+          >
+            <span>Skip Intro</span>
+            <ArrowRight className="h-4 w-4 transition-transform duration-200 group-hover:translate-x-0.5" />
+          </button>
         </div>
-      </div>
-      <button type="button" onClick={toggleSound} aria-pressed={sound} className={`${pill} left-5`}>
-        {sound ? '🔊 Sound on' : '🔇 Tap for sound'}
-      </button>
-      <button type="button" onClick={finish} className={`${pill} right-5`}>Skip intro</button>
+      )}
+
+      {phase === 'loading' && (
+        <div className="relative flex h-full w-full flex-col items-center justify-center px-6 text-center bg-[radial-gradient(ellipse_at_top,_#122347_0%,_#070b16_62%,_#050811_100%)] animate-[cc-fade-in_240ms_ease-out]">
+          <div className="relative flex h-24 w-24 items-center justify-center">
+            {/* Ambient radial glow */}
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 rounded-full bg-blue-500/20 blur-xl"
+            />
+            {/* Orbital spinner ring */}
+            <div
+              aria-hidden="true"
+              className="absolute inset-0 rounded-full border-2 border-blue-500/20 border-t-blue-400 border-r-blue-500/60 animate-spin"
+            />
+            <BrandMark className="relative h-12 w-12 drop-shadow-[0_4px_16px_rgba(37,99,235,0.45)]" />
+          </div>
+
+          <p className="mt-6 font-display text-2xl font-bold tracking-tight text-white">
+            CryptoChat
+          </p>
+          <p className="mt-1.5 text-xs sm:text-sm text-blue-200/80">
+            Initializing your private workspace…
+          </p>
+
+          {/* Indeterminate progress indicator */}
+          <div
+            aria-hidden="true"
+            className="mt-6 h-1 w-44 overflow-hidden rounded-full bg-white/10"
+          >
+            <div className="h-full w-1/2 rounded-full bg-gradient-to-r from-blue-500 via-sky-400 to-blue-500 animate-[cc-loading-slide_1.15s_ease-in-out_infinite]" />
+          </div>
+        </div>
+      )}
     </div>
   );
 };
