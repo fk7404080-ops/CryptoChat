@@ -1,0 +1,119 @@
+{
+  "entities": {
+    "UserPreferenceProfile": {
+      "title": "UserPreferenceProfile",
+      "description": "Authenticated user profile and synced UI preference state with strict owner-only PII isolation.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User-facing display name.",
+          "minLength": 2,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified account email address.",
+          "maxLength": 120
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["light", "dark"],
+          "description": "Persisted authenticated workspace theme preference."
+        },
+        "compactDensity": {
+          "type": "boolean",
+          "description": "Compact list density preference."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-update timestamp."
+        }
+      },
+      "required": ["uid", "displayName", "email", "theme", "compactDensity", "createdAt", "updatedAt"]
+    },
+    "ExperienceFeedback": {
+      "title": "ExperienceFeedback",
+      "description": "Immutable user experience rating submitted via Liquid Rating.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Feedback document ID.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "authorId": {
+          "type": "string",
+          "description": "UID of the authenticated author.",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "rating": {
+          "type": "integer",
+          "description": "Liquid rating score between 1 and 5."
+        },
+        "category": {
+          "type": "string",
+          "enum": ["messaging", "security", "mobile", "general"],
+          "description": "Feedback category."
+        },
+        "comment": {
+          "type": "string",
+          "description": "Optional user comment.",
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["id", "authorId", "rating", "category", "comment", "createdAt"]
+    },
+    "AdminRegistryEntry": {
+      "title": "AdminRegistryEntry",
+      "description": "Trusted administrator lookup document.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "grantedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "grantedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPreferenceProfile" },
+      "description": "Owner-isolated user preference profile documents."
+    },
+    "/feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/ExperienceFeedback" },
+      "description": "Immutable user feedback ratings scoped to author or admin."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminRegistryEntry" },
+      "description": "Read-only admin registry documents used for RBAC verification."
+    }
+  }
+}
