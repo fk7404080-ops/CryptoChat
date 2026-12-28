@@ -120,6 +120,7 @@ interface AppContextValue {
   login: (identifier: string, password: string, rememberMe: boolean) => Promise<OtpChallengeInfo>;
   verifyLoginOtp: (challengeId: string, code: string) => Promise<void>;
   resendLoginOtp: (challengeId: string) => Promise<OtpChallengeInfo>;
+  loginWithGoogle: () => Promise<void>;
   loginWithPasskey: (identifier?: string) => Promise<void>;
   registerPasskey: (deviceLabel?: string) => Promise<WebAuthnCredentialSummary>;
   removePasskey: (credentialRecordId: string) => Promise<void>;
@@ -137,7 +138,7 @@ interface AppContextValue {
   updateAccountSettings: (data: Partial<UserAccountSettings>) => Promise<void>;
   changePassword: (currentPassword: string, newPassword: string, revokeOthers: boolean) => Promise<void>;
   revokeSession: (sessionId: string) => Promise<void>;
-  deleteAccount: (password: string) => Promise<void>;
+  deleteAccount: (password: string, confirmText?: string) => Promise<void>;
   addContactByQuery: (query: string) => Promise<ContactRecord>;
   createStudyPeer: (fullName: string, department: string) => Promise<ContactRecord>;
   removeContact: (contactId: string) => Promise<void>;
@@ -802,25 +803,21 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         if (!res.ok) {
           throw new Error(data?.error || 'Registration failed.');
         }
+        // Save generated E2EE keys locally for when the user signs in manually next
         await saveLocalKeys(data.user.id, keys);
-        csrfTokenRef.current = data.csrfToken || null;
-        userRef.current = data.user;
-        writeThemeHint(data.user.theme);
-        setLoginNotice(null);
-        setUser(data.user);
-        setLocalKeys(keys);
-        await refreshWorkspace();
+        // Do NOT authenticate or redirect to dashboard on account creation
+        setLoginNotice('Account created successfully. Please sign in.');
         pushToast({
           variant: 'success',
           title: 'Account created',
-          description: 'Welcome to CryptoChat.',
+          description: 'Please sign in with your credentials.',
         });
-        navigate('/dashboard');
+        navigate('/login', { replace: true, preserveLoginNotice: true });
       } finally {
         setAuthLoading(false);
       }
     },
-    [navigate, pushToast, refreshWorkspace]
+    [navigate, pushToast]
   );
 
   const completeAuthenticatedEntry = useCallback(
@@ -943,6 +940,104 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     },
     [completeAuthenticatedEntry]
   );
+
+  const loginWithGoogle = useCallback(async () => {
+    setAuthLoading(true);
+    try {
+      const res = await fetch('/api/auth/google/url', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const data = (await res.json()) as { url?: string; error?: string };
+      if (!res.ok || !data.url) {
+        throw new Error(data.error || 'Google Sign-In is currently unavailable.');
+      }
+
+      const popup = window.open(
+        data.url,
+        'cryptochat_google_oauth',
+        'width=520,height=660,left=120,top=80'
+      );
+      if (!popup) {
+        throw new Error('Popup blocked. Please allow popups for this site and try again.');
+      }
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+        const cleanup = () => {
+          window.removeEventListener('message', onMessage);
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+        };
+
+        const finishSuccess = async () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          await restoreSessionFromServer();
+          if (userRef.current) {
+            pushToast({
+              variant: 'success',
+              title: 'Signed in with Google',
+              description: `Welcome, ${userRef.current.fullName}.`,
+            });
+            navigate('/dashboard');
+            resolve();
+          } else {
+            reject(new Error('Could not complete Google sign-in session. Please try again.'));
+          }
+        };
+
+        const finishError = (message: string) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(new Error(message));
+        };
+
+        const onMessage = (event: MessageEvent) => {
+          if (event.origin !== window.location.origin) return;
+          if (event.source && event.source !== popup) return;
+          const payload = event.data as { type?: string; error?: string } | null;
+          if (!payload || typeof payload !== 'object') return;
+          if (payload.type === 'OAUTH_AUTH_SUCCESS') {
+            void finishSuccess();
+          } else if (payload.type === 'OAUTH_AUTH_ERROR') {
+            finishError(payload.error || 'Google sign-in failed.');
+          }
+        };
+
+        window.addEventListener('message', onMessage);
+
+        pollTimer = setInterval(async () => {
+          if (popup.closed && !settled) {
+            cleanup();
+            // Fallback check in case COOP severed window.opener after a successful callback
+            await restoreSessionFromServer();
+            if (userRef.current) {
+              settled = true;
+              pushToast({
+                variant: 'success',
+                title: 'Signed in with Google',
+                description: `Welcome, ${userRef.current.fullName}.`,
+              });
+              navigate('/dashboard');
+              resolve();
+            } else {
+              settled = true;
+              reject(new Error('Google sign-in was cancelled.'));
+            }
+          }
+        }, 400);
+      });
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [navigate, pushToast, restoreSessionFromServer]);
 
   const refreshPasskeys = useCallback(async () => {
     const res = await apiFetch<{ credentials: WebAuthnCredentialSummary[] }>(
@@ -1100,11 +1195,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   );
 
   const deleteAccount = useCallback(
-    async (password: string) => {
+    async (password: string, confirmText?: string) => {
       const currentId = user?.id;
       await apiFetch('/api/account', {
         method: 'DELETE',
-        body: JSON.stringify({ password }),
+        body: JSON.stringify({ password, ...(confirmText ? { confirmText } : {}) }),
       });
       if (currentId) {
         await clearLocalKeys(currentId);
@@ -1429,6 +1524,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         login,
         verifyLoginOtp,
         resendLoginOtp,
+        loginWithGoogle,
         loginWithPasskey,
         registerPasskey,
         removePasskey,

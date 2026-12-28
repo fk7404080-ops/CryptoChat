@@ -15,6 +15,13 @@ import {
   withRetry,
   writeJsonAtomicSync,
 } from './server/reliability';
+import {
+  OAUTH_STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  getGoogleRedirectUri,
+  renderOAuthCallbackHtml,
+} from './server/oauthHelpers';
 
 export type UserRole = 'user' | 'academic_reviewer' | 'admin';
 export type AccountStatus = 'active' | 'suspended';
@@ -54,7 +61,8 @@ interface StoredUser {
   suspendedAt?: string | null;
   suspensionReason?: string | null;
   isInteractiveStudyPeer?: boolean;
-  authProvider?: 'local';
+  authProvider?: 'local' | 'google';
+  googleSub?: string | null;
   emailVerified?: boolean;
   encryptedPeerKeys?: EncryptedSecretEnvelope;
   publicKeys: {
@@ -584,11 +592,12 @@ function setSessionCookie(req: Request, res: Response, rawToken: string, maxAgeS
     'HttpOnly',
   ];
   if (isHttpsRequest(req)) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    // Omit Partitioned so top-level OAuth popup callbacks share the cookie with the iframe
+    attrs.push('Secure', 'SameSite=None');
   } else {
     attrs.push('SameSite=Lax');
   }
-  res.setHeader('Set-Cookie', attrs.join('; '));
+  res.append('Set-Cookie', attrs.join('; '));
 }
 
 function clearSessionCookie(req: Request, res: Response) {
@@ -600,11 +609,42 @@ function clearSessionCookie(req: Request, res: Response) {
     'HttpOnly',
   ];
   if (isHttpsRequest(req)) {
-    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+    attrs.push('Secure', 'SameSite=None');
   } else {
     attrs.push('SameSite=Lax');
   }
-  res.setHeader('Set-Cookie', attrs.join('; '));
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function setOAuthStateCookie(req: Request, res: Response, nonce: string) {
+  const attrs = [
+    `${OAUTH_STATE_COOKIE_NAME}=${encodeURIComponent(nonce)}`,
+    'Path=/auth/callback',
+    'Max-Age=600',
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push('Secure', 'SameSite=None');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function clearOAuthStateCookie(req: Request, res: Response) {
+  const attrs = [
+    `${OAUTH_STATE_COOKIE_NAME}=`,
+    'Path=/auth/callback',
+    'Max-Age=0',
+    'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+    'HttpOnly',
+  ];
+  if (isHttpsRequest(req)) {
+    attrs.push('Secure', 'SameSite=None');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
 }
 
 function sanitizeUser(user: StoredUser) {
@@ -1284,7 +1324,11 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       const mutating = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method);
       const originHeader = req.headers.origin;
       const refererHeader = req.headers.referer;
-      const expectedHost = (req.headers['x-forwarded-host'] as string) || req.headers.host;
+      const rawForwardedHost = req.headers['x-forwarded-host'];
+      const forwardedHost = Array.isArray(rawForwardedHost)
+        ? rawForwardedHost[0]
+        : rawForwardedHost?.split(',')[0]?.trim();
+      const expectedHost = forwardedHost || req.headers.host;
 
       if (mutating && originHeader) {
         try {
@@ -1420,9 +1464,10 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       bio: '',
       department: '',
       createdAt: now,
-      online: true,
+      online: false,
       lastSeenAt: now,
-      lastLoginAt: now,
+      lastLoginAt: null,
+      authProvider: 'local',
       publicKeys: {
         ecdhPublicJwk: validEcdhJwk,
         ecdsaPublicJwk: validEcdsaJwk,
@@ -1450,53 +1495,13 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       },
     };
 
-    const rawToken = crypto.randomBytes(32).toString('hex');
-    const csrfToken = crypto.randomBytes(32).toString('hex');
-    const ttlSeconds = 7 * 24 * 60 * 60;
-    const ua = parseUserAgent(req.headers['user-agent'] || '');
-    const clientIp = extractClientIp(req);
-    const approxLocation = approximateLocationFromIp(clientIp, req);
-    const session: StoredSession = {
-      id: crypto.randomUUID(),
-      tokenHash: hashToken(rawToken),
-      csrfTokenHash: hashToken(csrfToken),
-      encryptedCsrfToken: encryptAtRest({ csrfToken }),
-      userId: newUser.id,
-      deviceName: ua.deviceName,
-      browser: ua.browser,
-      os: ua.os,
-      ipAddress: clientIp,
-      createdAt: now,
-      lastActiveAt: now,
-      expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
-    };
-
     store.users.push(newUser);
-    store.sessions.push(session);
-    recordLoginAttempt({
-      userId: newUser.id,
-      identifier: newUser.username,
-      username: newUser.username,
-      email: newUser.email,
-      ipAddress: clientIp,
-      approxLocation,
-      browser: ua.browser,
-      os: ua.os,
-      deviceType: ua.deviceType,
-      status: 'success',
-      failureReason: null,
-      isNewDevice: false,
-      isUnusual: false,
-      unusualReason: null,
-      createdAt: now,
-    });
     saveStore();
 
-    setSessionCookie(req, res, rawToken, ttlSeconds);
+    // Separate account creation from authentication: do NOT issue a session or cookie on sign-up
     res.status(201).json({
-      token: rawToken,
-      csrfToken,
       user: sanitizeUser(newUser),
+      message: 'Account created successfully. Please sign in.',
     });
   });
 
@@ -1511,7 +1516,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     }
   >();
 
-  function issueAuthenticatedSession(
+  function createSessionForUser(
     req: Request,
     res: Response,
     user: StoredUser,
@@ -1521,7 +1526,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       priorFailures?: number;
       methodLabel: string;
     }
-  ) {
+  ): { rawToken: string; csrfToken: string } {
     const ua = parseUserAgent(req.headers['user-agent'] || '');
     const clientIp = extractClientIp(req);
     const approxLocation = approximateLocationFromIp(clientIp, req);
@@ -1605,12 +1610,277 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
 
     saveStore();
     setSessionCookie(req, res, rawToken, ttlSeconds);
+    return { rawToken, csrfToken };
+  }
+
+  function issueAuthenticatedSession(
+    req: Request,
+    res: Response,
+    user: StoredUser,
+    meta: {
+      identifier: string;
+      rememberMe?: boolean;
+      priorFailures?: number;
+      methodLabel: string;
+    }
+  ) {
+    const { rawToken, csrfToken } = createSessionForUser(req, res, user, meta);
     res.json({
       token: rawToken,
       csrfToken,
       user: sanitizeUser(user),
     });
   }
+
+  // Google OAuth 2.0 Popup Flow (no Firebase dependency)
+  app.get('/api/auth/google/url', (req: Request, res: Response) => {
+    const clientId = process.env['GOOGLE_CLIENT_ID']?.trim();
+    const clientSecret = process.env['GOOGLE_CLIENT_SECRET']?.trim();
+    if (!clientId || !clientSecret) {
+      res.status(503).json({
+        error:
+          'Google Sign-In is not configured yet. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET in your environment settings.',
+      });
+      return;
+    }
+
+    const { state, nonce, codeChallenge } = createOAuthState();
+    setOAuthStateCookie(req, res, nonce);
+
+    const redirectUri = getGoogleRedirectUri('/auth/callback');
+    const authUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+    authUrl.searchParams.set('client_id', clientId);
+    authUrl.searchParams.set('redirect_uri', redirectUri);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('scope', 'openid email profile');
+    authUrl.searchParams.set('state', state);
+    authUrl.searchParams.set('code_challenge', codeChallenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
+    authUrl.searchParams.set('prompt', 'select_account');
+
+    res.json({ url: authUrl.toString() });
+  });
+
+  const handleGoogleOAuthCallback = async (req: Request, res: Response) => {
+    const cookies = parseCookies(req.headers.cookie);
+    const cookieNonce = cookies[OAUTH_STATE_COOKIE_NAME];
+    clearOAuthStateCookie(req, res);
+
+    const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
+    if (errorParam) {
+      const message =
+        errorParam === 'access_denied'
+          ? 'Google sign-in was cancelled.'
+          : 'Google sign-in could not be completed.';
+      res.status(400).type('html').send(renderOAuthCallbackHtml(false, message));
+      return;
+    }
+
+    const stateParam = typeof req.query.state === 'string' ? req.query.state : '';
+    const codeParam = typeof req.query.code === 'string' ? req.query.code : '';
+    const verifiedState = consumeOAuthState(stateParam, cookieNonce);
+    if (!verifiedState.valid || !verifiedState.codeVerifier || !codeParam) {
+      res
+        .status(400)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Google sign-in session expired or invalid. Please try again.'));
+      return;
+    }
+
+    const clientId = process.env['GOOGLE_CLIENT_ID']?.trim();
+    const clientSecret = process.env['GOOGLE_CLIENT_SECRET']?.trim();
+    if (!clientId || !clientSecret) {
+      res
+        .status(500)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Google OAuth credentials are not configured on the server.'));
+      return;
+    }
+
+    try {
+      const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          code: codeParam,
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: getGoogleRedirectUri('/auth/callback'),
+          grant_type: 'authorization_code',
+          code_verifier: verifiedState.codeVerifier,
+        }),
+      });
+      if (!tokenRes.ok) {
+        res
+          .status(400)
+          .type('html')
+          .send(renderOAuthCallbackHtml(false, 'Google token exchange failed. Please try again.'));
+        return;
+      }
+      const tokenJson = (await tokenRes.json()) as { access_token?: string };
+      if (!tokenJson.access_token) {
+        res
+          .status(400)
+          .type('html')
+          .send(renderOAuthCallbackHtml(false, 'Google did not return an access token.'));
+        return;
+      }
+
+      const profileRes = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+        headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+      });
+      if (!profileRes.ok) {
+        res
+          .status(400)
+          .type('html')
+          .send(renderOAuthCallbackHtml(false, 'Unable to read your Google account profile.'));
+        return;
+      }
+      const profile = (await profileRes.json()) as {
+        sub?: string;
+        email?: string;
+        email_verified?: boolean;
+        name?: string;
+      };
+
+      const googleSub = typeof profile.sub === 'string' ? profile.sub.trim() : '';
+      const rawEmail = typeof profile.email === 'string' ? profile.email.trim().toLowerCase() : '';
+      if (!googleSub || !rawEmail || profile.email_verified !== true) {
+        res
+          .status(403)
+          .type('html')
+          .send(
+            renderOAuthCallbackHtml(false, 'Your Google account email must be verified to sign in.')
+          );
+        return;
+      }
+
+      // Prevent duplicate accounts: match by googleSub first, then by verified email
+      let user = store.users.find((u) => !u.isInteractiveStudyPeer && u.googleSub === googleSub);
+      if (!user) {
+        const matchedByEmail = store.users.find(
+          (u) => !u.isInteractiveStudyPeer && u.email === rawEmail
+        );
+        if (matchedByEmail) {
+          if (matchedByEmail.googleSub && matchedByEmail.googleSub !== googleSub) {
+            res
+              .status(409)
+              .type('html')
+              .send(
+                renderOAuthCallbackHtml(false, 'This email is already linked to another Google account.')
+              );
+            return;
+          }
+          matchedByEmail.googleSub = googleSub;
+          matchedByEmail.emailVerified = true;
+          user = matchedByEmail;
+        }
+      }
+
+      if (user && user.status === 'suspended') {
+        const clientIp = extractClientIp(req);
+        recordSecurityEvent({
+          type: 'suspended_login_attempt',
+          severity: 'medium',
+          userId: user.id,
+          identifier: user.username,
+          ipAddress: clientIp,
+          approxLocation: approximateLocationFromIp(clientIp, req),
+          summary: `Blocked Google sign-in attempt for suspended account @${user.username}.`,
+        });
+        saveStore();
+        res
+          .status(403)
+          .type('html')
+          .send(
+            renderOAuthCallbackHtml(
+              false,
+              'This account has been suspended. Contact an administrator for assistance.'
+            )
+          );
+        return;
+      }
+
+      if (!user) {
+        const baseSlug =
+          rawEmail
+            .split('@')[0]
+            .replace(/[^a-z0-9_.-]/g, '')
+            .slice(0, 20) || 'user';
+        let candidateUsername = baseSlug.length >= 3 ? baseSlug : `${baseSlug}_cc`;
+        while (store.users.some((u) => u.username === candidateUsername)) {
+          candidateUsername = `${baseSlug.slice(0, 18)}_${crypto.randomBytes(2).toString('hex')}`;
+        }
+        const now = new Date().toISOString();
+        const displayName =
+          typeof profile.name === 'string' && profile.name.trim().length >= 2
+            ? profile.name.trim().slice(0, 80)
+            : candidateUsername;
+
+        user = {
+          id: crypto.randomUUID(),
+          fullName: displayName,
+          username: candidateUsername,
+          email: rawEmail,
+          role: 'user',
+          status: 'active',
+          theme: 'light',
+          passwordHash: '',
+          passwordSalt: '',
+          authProvider: 'google',
+          googleSub,
+          emailVerified: true,
+          bio: '',
+          department: '',
+          createdAt: now,
+          online: true,
+          lastSeenAt: now,
+          lastLoginAt: now,
+          publicKeys: {
+            ecdhPublicJwk: null,
+            ecdsaPublicJwk: null,
+            fingerprint: computeKeyFingerprintServer(null, null),
+            keyAlgorithm: 'ECDH P-256 / ECDSA P-256',
+            rotatedAt: now,
+          },
+          encryptionSettings: {
+            defaultCipher: 'AES-256-GCM',
+            keyAgreement: 'ECDH-P256',
+            signatureScheme: 'ECDSA-P256',
+            autoVerifySignatures: true,
+            alertOnKeyChange: true,
+            forwardSecrecy: true,
+            stripAttachmentMetadata: true,
+            keyRotationIntervalDays: 90,
+          },
+          accountSettings: {
+            emailNotifications: true,
+            securityAlerts: true,
+            desktopNotifications: true,
+            compactDensity: false,
+            readReceipts: true,
+            typingIndicators: true,
+          },
+        };
+        store.users.push(user);
+      }
+
+      createSessionForUser(req, res, user, {
+        identifier: user.email,
+        rememberMe: true,
+        methodLabel: 'Google Account',
+      });
+      res.status(200).type('html').send(renderOAuthCallbackHtml(true));
+    } catch {
+      res
+        .status(500)
+        .type('html')
+        .send(renderOAuthCallbackHtml(false, 'Google sign-in failed unexpectedly. Please try again.'));
+    }
+  };
+
+  app.get('/auth/callback', handleGoogleOAuthCallback);
+  app.get('/auth/callback/', handleGoogleOAuthCallback);
 
   async function dispatchOtpChallenge(params: {
     userId: string;
@@ -2457,6 +2727,10 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       return;
     }
     const user = req.authUser!;
+    if (!user.passwordHash) {
+      res.status(400).json({ error: 'Password changes are not available for Google Sign-In accounts.' });
+      return;
+    }
     if (!verifyPassword(currentPassword, user.passwordHash, user.passwordSalt)) {
       res.status(403).json({ error: 'Current password is incorrect.' });
       return;

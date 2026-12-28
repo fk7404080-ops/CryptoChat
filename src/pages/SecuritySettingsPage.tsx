@@ -37,6 +37,7 @@ export const SecuritySettingsPage: React.FC = () => {
 
   if (!user) return null;
 
+  const isGoogleOnly = user.authProvider === 'google';
   const webAuthnAvailable = isWebAuthnSupported();
 
   const handlePasswordChange = async (e: React.FormEvent) => {
@@ -91,9 +92,15 @@ export const SecuritySettingsPage: React.FC = () => {
               Change Password
             </h2>
 
-            <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-              Use a strong password that you do not reuse on other websites.
-            </p>
+            {isGoogleOnly ? (
+              <div className="mt-4 rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/70 dark:bg-blue-950/30 p-3.5 text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                Your account signs in with Google. To update your password or recovery settings, visit your Google Account security page.
+              </div>
+            ) : (
+              <>
+                <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                  Use a strong password that you do not reuse on other websites.
+                </p>
 
                 {pwError && (
                   <div
@@ -175,6 +182,8 @@ export const SecuritySettingsPage: React.FC = () => {
                     <span>Update Password</span>
                   </button>
                 </form>
+              </>
+            )}
           </section>
 
           <section className="lg:col-span-7 rounded-xl bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-slate-800/90 overflow-hidden">

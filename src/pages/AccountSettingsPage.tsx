@@ -19,6 +19,7 @@ export const AccountSettingsPage: React.FC = () => {
   const [savingSettings, setSavingSettings] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
   const [deletePassword, setDeletePassword] = useState('');
+  const [deleteConfirmText, setDeleteConfirmText] = useState('');
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
@@ -30,6 +31,7 @@ export const AccountSettingsPage: React.FC = () => {
 
   if (!user || !draftSettings) return null;
 
+  const isGoogleOnly = user.authProvider === 'google';
   const saved = user.accountSettings;
   const isDirty =
     draftSettings.securityAlerts !== saved.securityAlerts ||
@@ -55,13 +57,21 @@ export const AccountSettingsPage: React.FC = () => {
 
   const handleDeleteConfirm = async () => {
     setDeleteError(null);
-    if (!deletePassword) {
+    if (isGoogleOnly) {
+      if (deleteConfirmText.trim() !== 'DELETE') {
+        setDeleteError('Type DELETE to confirm account deletion.');
+        return;
+      }
+    } else if (!deletePassword) {
       setDeleteError('Enter your password to confirm deletion.');
       return;
     }
     setDeleting(true);
     try {
-      await deleteAccount(deletePassword);
+      await deleteAccount(
+        isGoogleOnly ? '' : deletePassword,
+        isGoogleOnly ? deleteConfirmText.trim() : undefined
+      );
       setDeleteOpen(false);
     } catch (err) {
       setDeleteError(err instanceof Error ? err.message : 'Unable to delete account.');
@@ -196,6 +206,7 @@ export const AccountSettingsPage: React.FC = () => {
             type="button"
             onClick={() => {
               setDeletePassword('');
+              setDeleteConfirmText('');
               setDeleteError(null);
               setDeleteOpen(true);
             }}
@@ -211,7 +222,11 @@ export const AccountSettingsPage: React.FC = () => {
         open={deleteOpen}
         onClose={() => setDeleteOpen(false)}
         title="Confirm account deletion"
-        description="Enter your password to permanently delete your account."
+        description={
+          isGoogleOnly
+            ? 'Type DELETE below to permanently delete your Google-linked account.'
+            : 'Enter your password to permanently delete your account.'
+        }
       >
         <div className="space-y-4">
           {deleteError && (
@@ -219,19 +234,35 @@ export const AccountSettingsPage: React.FC = () => {
               {deleteError}
             </p>
           )}
-          <div>
-            <label htmlFor="del-pw" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              Password
-            </label>
-            <input
-              id="del-pw"
-              type="password"
-              value={deletePassword}
-              onChange={(e) => setDeletePassword(e.target.value)}
-              placeholder="Enter current password"
-              className="w-full px-3.5 py-2.5 rounded-lg bg-white dark:bg-[#070b16] border border-slate-300 dark:border-slate-700/80 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
-            />
-          </div>
+          {isGoogleOnly ? (
+            <div>
+              <label htmlFor="del-confirm" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Confirmation text
+              </label>
+              <input
+                id="del-confirm"
+                type="text"
+                value={deleteConfirmText}
+                onChange={(e) => setDeleteConfirmText(e.target.value)}
+                placeholder="Type DELETE"
+                className="w-full px-3.5 py-2.5 rounded-lg bg-white dark:bg-[#070b16] border border-slate-300 dark:border-slate-700/80 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+              />
+            </div>
+          ) : (
+            <div>
+              <label htmlFor="del-pw" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Password
+              </label>
+              <input
+                id="del-pw"
+                type="password"
+                value={deletePassword}
+                onChange={(e) => setDeletePassword(e.target.value)}
+                placeholder="Enter current password"
+                className="w-full px-3.5 py-2.5 rounded-lg bg-white dark:bg-[#070b16] border border-slate-300 dark:border-slate-700/80 text-sm text-slate-900 dark:text-slate-100 focus:outline-none focus:border-rose-500"
+              />
+            </div>
+          )}
           <div className="flex flex-wrap justify-end gap-3">
             <button
               type="button"

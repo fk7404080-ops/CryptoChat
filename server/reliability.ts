@@ -5,64 +5,78 @@ import path from 'node:path';
 const SENSITIVE_KEY_PATTERN =
   /(password|passcode|hash|salt|token|otp|code|secret|ciphertext|privatekey|privatejwk|authorization|cookie)/i;
 
-export function redactSensitiveData(value: unknown, depth = 0): unknown {
-  if (depth > 5) return '[TRUNCATED]';
-  if (value === null || value === undefined) return value;
-  if (typeof value === 'string') {
-    return value.length > 240 ? `${value.slice(0, 240)}…[+${value.length - 240}]` : value;
+/**
+ * Redacts sensitive fields and emits structured JSON logs.
+ */
+export class SecurityLogger {
+  private readonly maxDepth: number;
+  private readonly maxStringLen: number;
+  private readonly maxArrayLen: number;
+
+  constructor(maxDepth = 5, maxStringLen = 240, maxArrayLen = 20) {
+    this.maxDepth = maxDepth;
+    this.maxStringLen = maxStringLen;
+    this.maxArrayLen = maxArrayLen;
   }
-  if (typeof value === 'number' || typeof value === 'boolean') return value;
-  if (Array.isArray(value)) {
-    return value.slice(0, 20).map((item) => redactSensitiveData(item, depth + 1));
-  }
-  if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      if (SENSITIVE_KEY_PATTERN.test(k)) {
-        out[k] = '[REDACTED]';
-      } else {
-        out[k] = redactSensitiveData(v, depth + 1);
-      }
+
+  redact(value: unknown, depth = 0): unknown {
+    if (depth > this.maxDepth) return '[TRUNCATED]';
+    if (value === null || value === undefined) return value;
+    if (typeof value === 'string') {
+      return value.length > this.maxStringLen
+        ? `${value.slice(0, this.maxStringLen)}…[+${value.length - this.maxStringLen}]`
+        : value;
     }
-    return out;
+    if (typeof value === 'number' || typeof value === 'boolean') return value;
+    if (Array.isArray(value)) {
+      return value.slice(0, this.maxArrayLen).map((item) => this.redact(item, depth + 1));
+    }
+    if (typeof value === 'object') {
+      const out: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        out[k] = SENSITIVE_KEY_PATTERN.test(k) ? '[REDACTED]' : this.redact(v, depth + 1);
+      }
+      return out;
+    }
+    return String(value);
   }
-  return String(value);
+
+  log(level: 'info' | 'warn' | 'error', event: string, meta: Record<string, unknown> = {}): void {
+    const entry = {
+      timestamp: new Date().toISOString(),
+      level,
+      event,
+      ...((this.redact(meta) as Record<string, unknown>) || {}),
+    };
+    const line = JSON.stringify(entry);
+    if (level === 'error') {
+      console.error(line);
+    } else if (level === 'warn') {
+      console.warn(line);
+    } else if (process.env.CRYPTOCHAT_VERBOSE_LOGS === '1') {
+      console.log(line);
+    }
+  }
 }
 
-export function logEvent(
-  level: 'info' | 'warn' | 'error',
-  event: string,
-  meta: Record<string, unknown> = {}
-): void {
-  const entry = {
-    timestamp: new Date().toISOString(),
-    level,
-    event,
-    ...((redactSensitiveData(meta) as Record<string, unknown>) || {}),
-  };
-  const line = JSON.stringify(entry);
-  if (level === 'error') {
-    console.error(line);
-  } else if (level === 'warn') {
-    console.warn(line);
-  } else if (process.env.CRYPTOCHAT_VERBOSE_LOGS === '1') {
-    console.log(line);
-  }
-}
-
-export function writeJsonAtomicSync(filePath: string, data: unknown): void {
-  const dir = path.dirname(filePath);
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  }
-  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
-  const serialized = JSON.stringify(data, null, 2);
-  fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    // Ignore chmod failure on unsupported filesystems
+/**
+ * Atomic JSON writer using temp-file + rename with restrictive permissions.
+ */
+export class AtomicJsonWriter {
+  writeSync(filePath: string, data: unknown): void {
+    const dir = path.dirname(filePath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    }
+    const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    const serialized = JSON.stringify(data, null, 2);
+    fs.writeFileSync(tmpPath, serialized, { encoding: 'utf8', mode: 0o600 });
+    fs.renameSync(tmpPath, filePath);
+    try {
+      fs.chmodSync(filePath, 0o600);
+    } catch {
+      // Ignore chmod failure on unsupported filesystems
+    }
   }
 }
 
@@ -77,10 +91,12 @@ export interface BackupMetadata {
 export class BackupManager {
   private readonly backupsDir: string;
   private readonly maxBackups: number;
+  private readonly writer: AtomicJsonWriter;
 
-  constructor(dataDir: string, maxBackups = 15) {
+  constructor(dataDir: string, maxBackups = 15, writer = atomicJsonWriter) {
     this.backupsDir = path.resolve(dataDir, 'backups');
     this.maxBackups = Math.max(3, Math.min(100, maxBackups));
+    this.writer = writer;
   }
 
   ensureDir(): void {
@@ -105,7 +121,7 @@ export class BackupManager {
       createdAt,
       store: storeData,
     };
-    writeJsonAtomicSync(targetPath, payload);
+    this.writer.writeSync(targetPath, payload);
     const stat = fs.statSync(targetPath);
     this.pruneOldSnapshots();
 
@@ -268,27 +284,58 @@ export class CircuitBreaker {
   }
 }
 
-export async function withRetry<T>(
-  fn: () => Promise<T>,
-  options: { maxAttempts?: number; baseDelayMs?: number } = {}
-): Promise<T> {
-  const maxAttempts = Math.max(1, options.maxAttempts ?? 3);
-  const baseDelayMs = Math.max(10, options.baseDelayMs ?? 120);
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      return await fn();
-    } catch (err) {
-      lastError = err;
-      if (err instanceof Error && err.message === 'CIRCUIT_OPEN') {
-        throw err;
-      }
-      if (attempt < maxAttempts) {
-        const jitter = Math.floor(Math.random() * 40);
-        const delay = baseDelayMs * Math.pow(2, attempt - 1) + jitter;
-        await new Promise((resolve) => setTimeout(resolve, delay));
+/**
+ * Exponential backoff retry policy with random jitter.
+ */
+export class RetryPolicy {
+  private readonly defaultMaxAttempts: number;
+  private readonly defaultBaseDelayMs: number;
+
+  constructor(defaultMaxAttempts = 3, defaultBaseDelayMs = 120) {
+    this.defaultMaxAttempts = defaultMaxAttempts;
+    this.defaultBaseDelayMs = defaultBaseDelayMs;
+  }
+
+  async execute<T>(
+    fn: () => Promise<T>,
+    options: { maxAttempts?: number; baseDelayMs?: number } = {}
+  ): Promise<T> {
+    const maxAttempts = Math.max(1, options.maxAttempts ?? this.defaultMaxAttempts);
+    const baseDelayMs = Math.max(10, options.baseDelayMs ?? this.defaultBaseDelayMs);
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        lastError = err;
+        if (err instanceof Error && err.message === 'CIRCUIT_OPEN') {
+          throw err;
+        }
+        if (attempt < maxAttempts) {
+          const jitter = Math.floor(Math.random() * 40);
+          const delay = baseDelayMs * Math.pow(2, attempt - 1) + jitter;
+          await new Promise((resolve) => setTimeout(resolve, delay));
+        }
       }
     }
+    throw lastError;
   }
-  throw lastError;
 }
+
+export const securityLogger = new SecurityLogger();
+export const atomicJsonWriter = new AtomicJsonWriter();
+export const retryPolicy = new RetryPolicy();
+
+export const redactSensitiveData = (value: unknown, depth = 0): unknown =>
+  securityLogger.redact(value, depth);
+export const logEvent = (
+  level: 'info' | 'warn' | 'error',
+  event: string,
+  meta: Record<string, unknown> = {}
+): void => securityLogger.log(level, event, meta);
+export const writeJsonAtomicSync = (filePath: string, data: unknown): void =>
+  atomicJsonWriter.writeSync(filePath, data);
+export const withRetry = <T>(
+  fn: () => Promise<T>,
+  options: { maxAttempts?: number; baseDelayMs?: number } = {}
+): Promise<T> => retryPolicy.execute(fn, options);
