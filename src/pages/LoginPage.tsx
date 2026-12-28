@@ -206,7 +206,7 @@ export const LoginPage: React.FC = () => {
   };
 
   return (
-    <div className="h-dvh w-full overflow-hidden auth-glow text-slate-900 grid grid-cols-1 lg:grid-cols-[46%_54%]">
+    <div className="min-h-dvh w-full auth-glow text-slate-900 grid grid-cols-1 lg:h-dvh lg:grid-cols-[46%_54%] lg:overflow-hidden">
       {/* Left glossy blue security panel */}
       <aside className="relative hidden h-full w-full lg:block overflow-hidden">
         <LiquidPanel />
@@ -224,8 +224,8 @@ export const LoginPage: React.FC = () => {
       </aside>
 
       {/* Right centered login viewport */}
-      <main className="h-full w-full overflow-hidden flex items-center justify-center px-4 sm:px-6 py-2">
-        <div className="w-full max-w-[400px] flex flex-col items-center">
+      <main className="min-h-dvh lg:h-full w-full overflow-y-auto lg:overflow-hidden flex flex-col px-4 sm:px-6 py-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+        <div className="my-auto w-full max-w-[400px] mx-auto flex flex-col items-center">
           {/* Brand header */}
           <div className="flex items-center justify-center gap-2 mb-1">
             <BrandMark className="w-6 h-6" />

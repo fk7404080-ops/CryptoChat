@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createServer as createViteServer } from 'vite';
@@ -30,6 +31,7 @@ import {
   auditHashChain,
   ipSecurityService,
   safeCsvExporter,
+  isTrustProxyEnabled,
 } from './server/securityIntel';
 
 export type UserRole = 'user' | 'academic_reviewer' | 'admin';
@@ -788,12 +790,54 @@ function maskEmailAddress(email: string): string {
   return `${visible}***@${domain}`;
 }
 
+/**
+ * Returns a directory the app can really write to. If the preferred path cannot
+ * be created or written (for example /var/data on a Render free service with no
+ * disk), we fall back to a temp directory and log a loud warning instead of
+ * running with an empty, unsaved store.
+ */
+function resolveWritableDataDir(preferred: string): { dir: string; fellBack: boolean; reason?: string } {
+  const probe = (dir: string): string | null => {
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const testFile = path.join(dir, `.write-probe-${process.pid}`);
+      fs.writeFileSync(testFile, 'ok');
+      fs.unlinkSync(testFile);
+      return null;
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      return `${e.code || 'UNKNOWN'}: ${String(e.message || '').slice(0, 160)}`;
+    }
+  };
+  const first = probe(preferred);
+  if (!first) return { dir: preferred, fellBack: false };
+  const fallback = path.join(os.tmpdir(), 'cryptochat-data');
+  const second = probe(fallback);
+  if (!second) return { dir: fallback, fellBack: true, reason: first };
+  return { dir: preferred, fellBack: false, reason: first };
+}
+
 export async function createCryptoChatApp(options: CreateAppOptions = {}): Promise<Express> {
-  const DATA_DIR = options.dataDir
+  const preferredDataDir = options.dataDir
     ? path.resolve(options.dataDir)
     : process.env.CRYPTOCHAT_DATA_DIR?.trim()
       ? path.resolve(process.env.CRYPTOCHAT_DATA_DIR.trim())
       : path.resolve(process.cwd(), '.cryptochat-data');
+  const dataDirResolution = resolveWritableDataDir(preferredDataDir);
+  const DATA_DIR = dataDirResolution.dir;
+  if (dataDirResolution.fellBack) {
+    console.error(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: 'error',
+        event: 'data_dir_fallback_temp',
+        preferred: preferredDataDir,
+        using: DATA_DIR,
+        warning: 'Data is NOT persistent across restarts. Attach a disk or fix CRYPTOCHAT_DATA_DIR.',
+        reason: dataDirResolution.reason,
+      })
+    );
+  }
   const DATA_FILE = path.resolve(DATA_DIR, 'store.json');
   const configuredBackups =
     options.maxBackups ?? Number.parseInt(process.env.CRYPTOCHAT_MAX_BACKUPS || '15', 10);
@@ -884,19 +928,43 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     };
   }
 
+  // Set when an existing store.json could not be read or parsed. While set we
+  // never write over that file, so an empty in-memory store cannot erase data.
+  let storeLoadBlocked = false;
+
+  function describeFsError(err: unknown): { code: string; message: string } {
+    const e = err as NodeJS.ErrnoException;
+    return {
+      code: typeof e?.code === 'string' ? e.code : 'UNKNOWN',
+      message: typeof e?.message === 'string' ? e.message.slice(0, 200) : '',
+    };
+  }
+
   function loadStore(): DataStore {
     try {
       if (!fs.existsSync(DATA_DIR)) {
         fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
       }
       backupManager.ensureDir();
+    } catch (err) {
+      // Data directory missing or not writable (e.g. /var/data without a disk).
+      logEvent('error', 'store_dir_unavailable', {
+        dataDir: DATA_DIR,
+        ...describeFsError(err),
+      });
+    }
+    try {
       if (fs.existsSync(DATA_FILE)) {
         const raw = fs.readFileSync(DATA_FILE, 'utf8');
         const parsed = JSON.parse(raw) as DataStore;
         return hydrateStoreShape(parsed);
       }
-    } catch {
-      logEvent('error', 'store_load_failed', {});
+    } catch (err) {
+      storeLoadBlocked = fs.existsSync(DATA_FILE);
+      logEvent('error', 'store_load_failed', {
+        blockedWrites: storeLoadBlocked,
+        ...describeFsError(err),
+      });
     }
     return hydrateStoreShape({});
   }
@@ -904,10 +972,14 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
   const store: DataStore = loadStore();
 
   function saveStore() {
+    if (storeLoadBlocked) {
+      logEvent('error', 'store_save_skipped_load_failed', {});
+      return;
+    }
     try {
       writeJsonAtomicSync(DATA_FILE, store);
-    } catch {
-      logEvent('error', 'store_save_failed', {});
+    } catch (err) {
+      logEvent('error', 'store_save_failed', describeFsError(err));
     }
   }
 
@@ -1279,7 +1351,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
 
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', process.env.CRYPTOCHAT_TRUST_PROXY === '1' ? 1 : false);
+  app.set('trust proxy', isTrustProxyEnabled() ? 1 : false);
   app.use(express.json({ limit: '4mb' }));
 
   const httpServer = http.createServer(app);
@@ -2718,7 +2790,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     if (explicitRpId) {
       return normalizeHostname(explicitRpId);
     }
-    const trustProxy = process.env.CRYPTOCHAT_TRUST_PROXY === '1';
+    const trustProxy = isTrustProxyEnabled();
     const rawHost = (
       (trustProxy ? (req.headers['x-forwarded-host'] as string) : '') ||
       req.headers.host ||

@@ -39,6 +39,15 @@ function formatDateTime(iso: string): string {
   });
 }
 
+
+function isLocalOrPrivateIp(ip: string): boolean {
+  if (!ip) return false;
+  if (ip === '127.0.0.1' || ip === '::1' || ip === '0.0.0.0') return true;
+  if (ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.')) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(ip)) return true;
+  return ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:');
+}
+
 export const AdminLoginActivityPage: React.FC = () => {
   const { apiFetch, pushToast } = useApp();
 
@@ -127,6 +136,16 @@ export const AdminLoginActivityPage: React.FC = () => {
       }
     >
       <div className="space-y-5">
+        {/* Proxy / local-IP diagnostic: warns when the server cannot see real client IPs */}
+        {logs.some((l) => isLocalOrPrivateIp(l.ipAddress)) && (
+          <div className="px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200">
+            <Info className="w-4 h-4 shrink-0 mt-0.5" />
+            <p className="leading-relaxed">
+              Some logins show a <strong className="font-medium">local or private IP</strong> (127.0.0.1, ::1, 10.x, 192.168.x). Real client IPs are not being recorded. If the app is deployed behind a proxy (such as Render), set <code>CRYPTOCHAT_TRUST_PROXY=1</code> and redeploy.
+            </p>
+          </div>
+        )}
+
         {/* Privacy & Approximate Location Notice */}
         <div className="px-4 py-3 rounded-xl bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-slate-800/90 flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400">
           <Info className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
