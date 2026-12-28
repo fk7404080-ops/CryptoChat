@@ -172,6 +172,12 @@ export const ChatPage: React.FC = () => {
   const [showJumpLatest, setShowJumpLatest] = useState(false);
   const [newMessagesWhileUp, setNewMessagesWhileUp] = useState(0);
 
+  const [mobileViewport, setMobileViewport] = useState<{
+    height: number;
+    offsetTop: number;
+    keyboardOpen: boolean;
+  } | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const messagesScrollRef = useRef<HTMLDivElement>(null);
@@ -181,6 +187,7 @@ export const ChatPage: React.FC = () => {
   const typingStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const groupRoomKeyCacheRef = useRef<Map<string, CryptoKey>>(new Map());
   const isNearBottomRef = useRef<boolean>(true);
+  const prevViewportHeightRef = useRef<number>(0);
 
   useEffect(() => {
     return () => {
@@ -207,13 +214,83 @@ export const ChatPage: React.FC = () => {
 
   const activeContact = useMemo(() => {
     if (activeChat?.kind !== 'dm') return null;
-    return contacts.find((c) => c.peerUserId === activeChat.id) || null;
-  }, [activeChat, contacts]);
+    const fromContacts = contacts.find((c) => c.peerUserId === activeChat.id);
+    if (fromContacts) return fromContacts;
+    // Fallback to conversation summary peer so composer never disappears if contacts list lags
+    return conversations.find((c) => c.peerId === activeChat.id)?.peer || null;
+  }, [activeChat, contacts, conversations]);
 
   const activeGroup: GroupChatRecord | null = useMemo(() => {
     if (activeChat?.kind !== 'group') return null;
     return groups.find((g) => g.id === activeChat.id) || null;
   }, [activeChat, groups]);
+
+  // Always keep thread pane & composer open on mobile when a chat is selected,
+  // even if the conversation has zero messages or peer details are still syncing.
+  const hasOpenThread = Boolean(activeChat);
+
+  // Visual Viewport API tracking for Android & iOS mobile keyboards
+  useEffect(() => {
+    if (!hasOpenThread) {
+      setMobileViewport(null);
+      return;
+    }
+
+    const updateViewport = () => {
+      if (window.innerWidth >= 768) {
+        setMobileViewport(null);
+        return;
+      }
+      const vv = window.visualViewport;
+      const height = Math.round(vv ? vv.height : window.innerHeight);
+      const offsetTop = Math.round(vv ? vv.offsetTop : 0);
+      const keyboardOpen = window.innerHeight - height > 120;
+
+      const prevHeight = prevViewportHeightRef.current;
+      prevViewportHeightRef.current = height;
+
+      setMobileViewport({ height, offsetTop, keyboardOpen });
+
+      // Keep latest messages visible when the mobile keyboard opens
+      if (prevHeight > 0 && height < prevHeight - 80 && isNearBottomRef.current) {
+        requestAnimationFrame(() => {
+          const el = messagesScrollRef.current;
+          if (el) el.scrollTop = el.scrollHeight;
+        });
+      }
+    };
+
+    prevViewportHeightRef.current = Math.round(
+      window.visualViewport ? window.visualViewport.height : window.innerHeight
+    );
+    updateViewport();
+
+    const vv = window.visualViewport;
+    vv?.addEventListener('resize', updateViewport);
+    vv?.addEventListener('scroll', updateViewport);
+    window.addEventListener('resize', updateViewport);
+    window.addEventListener('orientationchange', updateViewport);
+
+    return () => {
+      vv?.removeEventListener('resize', updateViewport);
+      vv?.removeEventListener('scroll', updateViewport);
+      window.removeEventListener('resize', updateViewport);
+      window.removeEventListener('orientationchange', updateViewport);
+    };
+  }, [hasOpenThread]);
+
+  // Lock background document scroll while mobile full-screen thread is open
+  useEffect(() => {
+    if (!hasOpenThread || window.innerWidth >= 768) return;
+    const prevOverflow = document.body.style.overflow;
+    const prevOverscroll = document.body.style.overscrollBehavior;
+    document.body.style.overflow = 'hidden';
+    document.body.style.overscrollBehavior = 'none';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      document.body.style.overscrollBehavior = prevOverscroll;
+    };
+  }, [hasOpenThread]);
 
   const getGroupRoomKey = useCallback(
     async (group: GroupChatRecord): Promise<CryptoKey | null> => {
@@ -760,9 +837,19 @@ export const ChatPage: React.FC = () => {
       isNearBottomRef.current = true;
       setShowJumpLatest(false);
       setNewMessagesWhileUp(0);
+      requestAnimationFrame(() => {
+        if (composerRef.current) {
+          composerRef.current.style.height = 'auto';
+          composerRef.current.focus({ preventScroll: true });
+        }
+        const el = messagesScrollRef.current;
+        if (el) el.scrollTop = el.scrollHeight;
+      });
       await refreshWorkspace();
       setTimeout(() => {
-        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+        const el = messagesScrollRef.current;
+        if (el) el.scrollTop = el.scrollHeight;
+        else messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
       }, 40);
     } catch (err) {
       pushToast({
@@ -1035,10 +1122,6 @@ export const ChatPage: React.FC = () => {
     return activeContact?.fullName || 'Contact';
   };
 
-  const hasOpenThread = Boolean(
-    (activeChat?.kind === 'dm' && activeContact) || (activeChat?.kind === 'group' && activeGroup)
-  );
-
   return (
     <AppShell
       title="Messages"
@@ -1256,14 +1339,23 @@ export const ChatPage: React.FC = () => {
           </div>
         </section>
 
-        {/* Right Active Chat Pane (Full-screen overlay on mobile < 768px when open) */}
+        {/* Right Active Chat Pane (Full-screen Visual-Viewport-aware overlay on mobile < 768px) */}
         <section
           aria-label="Active thread"
+          style={
+            hasOpenThread && mobileViewport
+              ? {
+                  top: `${mobileViewport.offsetTop}px`,
+                  height: `${mobileViewport.height}px`,
+                  maxHeight: `${mobileViewport.height}px`,
+                }
+              : undefined
+          }
           className={`${
             hasOpenThread
-              ? 'fixed inset-0 z-40 md:static md:inset-auto flex h-[100dvh] md:h-full'
+              ? 'fixed inset-x-0 top-0 z-40 md:static md:inset-auto flex h-[100dvh] md:h-full'
               : 'hidden md:flex'
-          } relative flex-1 min-w-0 min-h-0 flex-col overflow-hidden chat-wallpaper-bg`}
+          } relative flex-1 min-w-0 min-h-0 flex-col overflow-hidden overscroll-none chat-wallpaper-bg`}
         >
           {!hasOpenThread ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center">
@@ -1310,8 +1402,8 @@ export const ChatPage: React.FC = () => {
           ) : (
             <>
               {/* Active Conversation Header */}
-              <header className="h-14 sm:h-16 px-2.5 sm:px-4 border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#070d09] flex items-center justify-between gap-2 shrink-0">
-                <div className="flex items-center gap-2 sm:gap-3 min-w-0">
+              <header className="min-h-14 sm:h-16 pt-[env(safe-area-inset-top)] px-2 sm:px-4 border-b border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#070d09] flex items-center justify-between gap-1.5 sm:gap-2 shrink-0 w-full max-w-full overflow-hidden">
+                <div className="flex items-center gap-1.5 sm:gap-3 min-w-0 flex-1 py-1.5">
                   <button
                     type="button"
                     onClick={() => {
@@ -1320,7 +1412,7 @@ export const ChatPage: React.FC = () => {
                       setActiveChat(null);
                     }}
                     aria-label="Back to conversations"
-                    className="md:hidden h-11 w-11 -ml-1 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center shrink-0"
+                    className="md:hidden h-10 w-10 -ml-1 rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 flex items-center justify-center shrink-0"
                   >
                     <ArrowLeft className="w-5 h-5" />
                   </button>
@@ -1349,7 +1441,9 @@ export const ChatPage: React.FC = () => {
                     className="min-w-0 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded-md px-1 py-0.5"
                   >
                     <h2 className="font-display font-semibold text-sm text-slate-900 dark:text-slate-100 truncate">
-                      {activeGroup ? activeGroup.name : activeContact?.fullName}
+                      {activeGroup
+                        ? activeGroup.name
+                        : activeContact?.fullName || 'Conversation'}
                     </h2>
                     <p className="text-xs truncate">
                       {activeTypers.length > 0 ? (
@@ -1503,15 +1597,20 @@ export const ChatPage: React.FC = () => {
                 {threadLoading ? (
                   <MessageListSkeleton />
                 ) : visibleMessages.length === 0 ? (
-                  <div className="py-12 text-center space-y-2">
+                  <div className="py-10 px-3 text-center space-y-2.5">
                     <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/90 dark:bg-[#0f1a13] border border-slate-200 dark:border-slate-800 text-xs text-slate-600 dark:text-slate-300 shadow-xs">
-                      <Lock className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+                      <Lock className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
                       <span>
                         {threadSearchQuery
                           ? 'No messages match your search.'
-                          : `Messages here are private and end-to-end encrypted.`}
+                          : 'Messages here are private and end-to-end encrypted.'}
                       </span>
                     </div>
+                    {!threadSearchQuery && (
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        No messages yet. Type below to send the first message.
+                      </p>
+                    )}
                   </div>
                 ) : (
                   visibleMessages.map((msg, idx) => {
@@ -1798,10 +1897,14 @@ export const ChatPage: React.FC = () => {
                 </div>
               )}
 
-              {/* Message Composer Bar (Accessible above mobile keyboard) */}
+              {/* Message Composer Bar (Always visible, including on empty threads & above mobile keyboard) */}
               <form
                 onSubmit={handleSend}
-                className="relative px-2.5 sm:px-4 pt-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] border-t border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#070d09] space-y-2 shrink-0"
+                className={`relative px-2 sm:px-4 pt-2 border-t border-slate-200 dark:border-slate-800/80 bg-white dark:bg-[#070d09] space-y-2 shrink-0 w-full max-w-full ${
+                  mobileViewport?.keyboardOpen
+                    ? 'pb-2'
+                    : 'pb-[max(0.625rem,env(safe-area-inset-bottom))]'
+                }`}
               >
                 {showEmojiPicker && (
                   <div className="absolute bottom-full left-2.5 sm:left-4 mb-2 z-30">
@@ -1902,8 +2005,20 @@ export const ChatPage: React.FC = () => {
                     ref={composerRef}
                     rows={1}
                     value={draft}
+                    onFocus={() => {
+                      if (window.innerWidth < 768) {
+                        setTimeout(() => {
+                          const el = messagesScrollRef.current;
+                          if (el && isNearBottomRef.current) {
+                            el.scrollTop = el.scrollHeight;
+                          }
+                        }, 280);
+                      }
+                    }}
                     onChange={(e) => {
                       setDraft(e.target.value);
+                      e.target.style.height = 'auto';
+                      e.target.style.height = `${Math.min(e.target.scrollHeight, 128)}px`;
                       emitTyping(e.target.value.trim().length > 0);
                     }}
                     onBlur={() => emitTyping(false)}
@@ -1913,15 +2028,17 @@ export const ChatPage: React.FC = () => {
                         handleSend();
                       }
                     }}
-                    placeholder={`Message ${activeGroup ? activeGroup.name : activeContact?.fullName || ''}…`}
-                    className="flex-1 min-w-0 min-h-[44px] max-h-32 px-3 py-2.5 rounded-lg bg-slate-50 dark:bg-[#070b16] border border-slate-200 dark:border-slate-800 text-base sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-blue-500 resize-none"
+                    placeholder={`Message ${activeGroup ? activeGroup.name : activeContact?.fullName || 'conversation'}…`}
+                    enterKeyHint="send"
+                    className="flex-1 min-w-0 min-h-[44px] max-h-32 px-3 py-2.5 rounded-lg bg-slate-50 dark:bg-[#070b16] border border-slate-200 dark:border-slate-800 text-base sm:text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:border-blue-500 resize-none leading-snug"
                   />
 
                   <button
                     type="submit"
+                    onMouseDown={(e) => e.preventDefault()}
                     disabled={sending || (!draft.trim() && !attachment)}
                     aria-label="Send message"
-                    className="h-11 min-w-[44px] px-3.5 sm:px-4 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm font-medium inline-flex items-center justify-center gap-2 shrink-0 transition-colors"
+                    className="h-11 min-w-[44px] px-3 sm:px-4 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-sm font-medium inline-flex items-center justify-center gap-2 shrink-0 transition-colors"
                   >
                     {sending ? (
                       <Loader2 className="w-4 h-4 animate-spin" />

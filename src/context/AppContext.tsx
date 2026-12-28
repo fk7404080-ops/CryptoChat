@@ -8,6 +8,7 @@ import React, {
   useState,
 } from 'react';
 import {
+  AdminMfaChallengeInfo,
   AppRoute,
   CallSignalEvent,
   ContactRecord,
@@ -128,6 +129,9 @@ interface AppContextValue {
   login: (identifier: string, password: string, rememberMe: boolean) => Promise<OtpChallengeInfo>;
   verifyLoginOtp: (challengeId: string, code: string) => Promise<void>;
   resendLoginOtp: (challengeId: string) => Promise<OtpChallengeInfo>;
+  adminLogin: (identifier: string, password: string) => Promise<AdminMfaChallengeInfo>;
+  verifyAdminMfa: (challengeId: string, code: string) => Promise<void>;
+  resendAdminMfa: (challengeId: string) => Promise<AdminMfaChallengeInfo>;
   loginWithGoogle: () => Promise<void>;
   loginWithPasskey: (identifier?: string) => Promise<void>;
   registerPasskey: (deviceLabel?: string) => Promise<WebAuthnCredentialSummary>;
@@ -216,6 +220,7 @@ const VALID_ROUTES: AppRoute[] = [
   '/lab/vigenere',
   '/academic-access',
   '/admin-access',
+  '/admin/login',
   '/admin',
   '/admin/users',
   '/admin/sessions',
@@ -227,7 +232,7 @@ const VALID_ROUTES: AppRoute[] = [
   '/states',
 ];
 
-export const PUBLIC_ROUTES: AppRoute[] = ['/', '/login', '/register', '/states'];
+export const PUBLIC_ROUTES: AppRoute[] = ['/', '/login', '/register', '/admin/login', '/states'];
 
 const THEME_HINT_KEY = 'cc_theme_hint';
 
@@ -937,6 +942,97 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     };
   }, []);
 
+  const adminLogin = useCallback(
+    async (identifier: string, password: string): Promise<AdminMfaChallengeInfo> => {
+      setAuthLoading(true);
+      try {
+        const res = await fetch('/api/admin/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ identifier, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data?.error || 'Invalid administrator credentials.');
+        }
+        return data as AdminMfaChallengeInfo;
+      } finally {
+        setAuthLoading(false);
+      }
+    },
+    []
+  );
+
+  const verifyAdminMfa = useCallback(
+    async (challengeId: string, code: string) => {
+      setAuthLoading(true);
+      try {
+        const res = await fetch('/api/admin/auth/mfa/verify', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ challengeId, code }),
+        });
+        const data = (await res.json()) as {
+          user?: UserProfile;
+          csrfToken?: string;
+          mustChangePassword?: boolean;
+          error?: string;
+        };
+        if (!res.ok || !data.user) {
+          throw new Error(data?.error || 'Administrator MFA verification failed.');
+        }
+        csrfTokenRef.current = data.csrfToken || null;
+        userRef.current = data.user;
+        writeThemeHint(data.user.theme);
+        setLoginNotice(null);
+        setUser(data.user);
+        await ensureLocalKeysForUser(data.user);
+        await refreshWorkspace();
+        if (data.mustChangePassword || data.user.mustChangePassword) {
+          pushToast({
+            variant: 'warning',
+            title: 'Password change required',
+            description: 'Replace your initial environment-provisioned admin password.',
+          });
+          navigate('/admin/profile', { replace: true });
+        } else {
+          pushToast({
+            variant: 'success',
+            title: 'Admin session verified',
+            description: `Signed in as @${data.user.username} (4-hour session).`,
+          });
+          navigate('/admin', { replace: true });
+        }
+      } finally {
+        setAuthLoading(false);
+      }
+    },
+    [ensureLocalKeysForUser, navigate, pushToast, refreshWorkspace]
+  );
+
+  const resendAdminMfa = useCallback(async (challengeId: string): Promise<AdminMfaChallengeInfo> => {
+    const res = await fetch('/api/admin/auth/mfa/resend', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ challengeId }),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      throw new Error(data?.error || 'Unable to resend administrator verification code.');
+    }
+    return {
+      requiresMfa: true,
+      challengeId: data.challengeId,
+      maskedDestination: data.maskedDestination,
+      expiresInSeconds: data.expiresInSeconds,
+      resendCooldownSeconds: data.resendCooldownSeconds,
+      deliveryConfigured: data.deliveryConfigured,
+    };
+  }, []);
+
   const loginWithPasskey = useCallback(
     async (identifier?: string) => {
       setAuthLoading(true);
@@ -1212,14 +1308,19 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   }, [apiFetch]);
 
   const logout = useCallback(async () => {
+    const wasAdminRoute = routeRef.current.startsWith('/admin') && routeRef.current !== '/admin-access';
     try {
       await apiFetch('/api/auth/logout', { method: 'POST' });
     } catch {
       // Proceed with local cleanup even if session already expired
     } finally {
       clearClientAuthState();
-      setLoginNotice('You have been signed out successfully.');
-      navigate('/login', { replace: true, preserveLoginNotice: true });
+      if (wasAdminRoute) {
+        navigate('/admin/login', { replace: true });
+      } else {
+        setLoginNotice('You have been signed out successfully.');
+        navigate('/login', { replace: true, preserveLoginNotice: true });
+      }
     }
   }, [apiFetch, clearClientAuthState, navigate]);
 
@@ -1290,10 +1391,14 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const changePassword = useCallback(
     async (currentPassword: string, newPassword: string, revokeOthers: boolean) => {
-      await apiFetch('/api/auth/password', {
+      const res = await apiFetch<{ ok: boolean; user?: UserProfile }>('/api/auth/password', {
         method: 'PUT',
         body: JSON.stringify({ currentPassword, newPassword, revokeOthers }),
       });
+      if (res.user) {
+        userRef.current = res.user;
+        setUser(res.user);
+      }
       await refreshWorkspace();
       pushToast({
         variant: 'success',
@@ -1643,6 +1748,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         login,
         verifyLoginOtp,
         resendLoginOtp,
+        adminLogin,
+        verifyAdminMfa,
+        resendAdminMfa,
         loginWithGoogle,
         loginWithPasskey,
         registerPasskey,

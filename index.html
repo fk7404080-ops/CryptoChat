@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
     <title>CryptoChat — Secure Messaging Platform</title>
     <meta name="description" content="Private, everyday messaging with organized contacts and simple account controls." />
     <meta property="og:title" content="CryptoChat — Secure Messaging Platform" />
@@ -21,7 +21,8 @@
           path === '/register' ||
           path === '/states' ||
           path === '/academic-access' ||
-          path === '/admin-access';
+          path === '/admin-access' ||
+          path === '/admin/login';
         if (!isPublic) {
           try {
             if (window.sessionStorage.getItem('cc_theme_hint') === 'dark') {

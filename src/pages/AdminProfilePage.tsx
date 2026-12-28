@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Monitor, Smartphone, Sun, Moon, Loader2, AlertCircle, ShieldCheck } from 'lucide-react';
+import { Monitor, Smartphone, Sun, Moon, Loader2, AlertCircle, ShieldCheck, AlertTriangle } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { AdminShell } from '../components/AdminShell';
 import { SplitConfirmButton } from '../components/SplitConfirmButton';
@@ -146,6 +146,20 @@ export const AdminProfilePage: React.FC = () => {
               </div>
             ) : (
               <>
+                {user.mustChangePassword && (
+                  <div
+                    role="alert"
+                    className="mt-3 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/70 flex items-start gap-2.5 text-xs text-amber-900 dark:text-amber-200 leading-relaxed"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      <strong className="font-semibold">Password rotation required.</strong> This
+                      administrator account is using its initial environment-provisioned password.
+                      Set a new private password now.
+                    </span>
+                  </div>
+                )}
+
                 <p className="mt-1 text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
                   Use a unique password for your administrator account.
                 </p>

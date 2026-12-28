@@ -10,6 +10,7 @@ import {
   MailCheck,
   RefreshCw,
   RotateCcw,
+  ShieldCheck,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { LiquidPanel } from '../components/LiquidPanel';
@@ -258,7 +259,7 @@ export const LoginPage: React.FC = () => {
             }}
             onBlur={() => setField(null)}
             onInput={() => setError(null)}
-            className="w-full bg-white border border-slate-200 auth-card px-5 py-4 sm:px-6 sm:py-5"
+            className="w-full bg-white border border-slate-200 auth-card px-5 py-3.5 sm:px-6 sm:py-4"
           >
             {otpChallenge ? (
               <>
@@ -541,14 +542,24 @@ export const LoginPage: React.FC = () => {
               </>
             )}
 
-            <div className="mt-3.5 pt-3 border-t border-slate-200 text-center text-xs text-slate-600">
-              Don&apos;t have an account?{' '}
+            <div className="mt-3 pt-2.5 border-t border-slate-200 space-y-2 text-center text-xs text-slate-600">
+              <div>
+                Don&apos;t have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => navigate('/register')}
+                  className="text-blue-700 hover:text-blue-600 font-semibold"
+                >
+                  Create account
+                </button>
+              </div>
               <button
                 type="button"
-                onClick={() => navigate('/register')}
-                className="text-blue-700 hover:text-blue-600 font-semibold"
+                onClick={() => navigate('/admin/login')}
+                className="w-full h-9 px-3 rounded-lg border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-semibold transition-colors flex items-center justify-center gap-1.5"
               >
-                Create account
+                <ShieldCheck className="w-3.5 h-3.5 text-slate-700" />
+                <span>Admin Sign In</span>
               </button>
             </div>
           </div>

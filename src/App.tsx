@@ -31,6 +31,9 @@ const AcademicAccessPage = lazy(() =>
 const AdminAccessPage = lazy(() =>
   import('./pages/AdminAccessPage').then((m) => ({ default: m.AdminAccessPage }))
 );
+const AdminLoginPage = lazy(() =>
+  import('./pages/AdminLoginPage').then((m) => ({ default: m.AdminLoginPage }))
+);
 const AdminDashboardPage = lazy(() =>
   import('./pages/AdminDashboardPage').then((m) => ({ default: m.AdminDashboardPage }))
 );
@@ -120,7 +123,7 @@ const AdminGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 
   useEffect(() => {
     if (!authInitializing && !user) {
-      navigate('/login', { replace: true });
+      navigate('/admin/login', { replace: true });
     }
   }, [authInitializing, navigate, user]);
 
@@ -136,7 +139,7 @@ const AdminGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   }
 
   if (!user) {
-    return <LoginPage />;
+    return <AdminLoginPage />;
   }
 
   if (user.role !== 'admin') {
@@ -158,13 +161,22 @@ const AdminGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
               Admin Panel.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => navigate('/dashboard', { replace: true })}
-            className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium"
-          >
-            Return to Workspace
-          </button>
+          <div className="space-y-2.5">
+            <button
+              type="button"
+              onClick={() => navigate('/dashboard', { replace: true })}
+              className="w-full py-2.5 px-4 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-sm font-medium"
+            >
+              Return to Workspace
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/admin/login', { replace: true })}
+              className="w-full py-2.5 px-4 rounded-lg border border-slate-300 dark:border-slate-700 bg-transparent hover:bg-slate-100 dark:hover:bg-slate-800/60 text-slate-800 dark:text-slate-200 text-sm font-medium"
+            >
+              Sign in via Admin Sign In
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -247,6 +259,8 @@ const RouterView: React.FC = () => {
       );
     case '/admin-access':
       return <AdminAccessPage />;
+    case '/admin/login':
+      return <AdminLoginPage />;
     case '/admin':
       return (
         <AdminGate>

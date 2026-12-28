@@ -25,6 +25,12 @@ services:
         generateValue: true
       - key: CRYPTOCHAT_ADMIN_PASSCODE
         generateValue: true
+      - key: CRYPTOCHAT_ADMIN_EMAIL
+        sync: false
+      - key: CRYPTOCHAT_ADMIN_PASSWORD
+        sync: false
+      - key: CRYPTOCHAT_ADMIN_NAME
+        sync: false
       - key: CRYPTOCHAT_ACADEMIC_PASSCODE
         generateValue: true
       - key: CRYPTOCHAT_MAX_BACKUPS

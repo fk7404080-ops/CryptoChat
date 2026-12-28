@@ -80,6 +80,7 @@ interface StoredUser {
   authProvider?: 'local' | 'google';
   googleSub?: string | null;
   emailVerified?: boolean;
+  mustChangePassword?: boolean;
   encryptedPeerKeys?: EncryptedSecretEnvelope;
   publicKeys: {
     ecdhPublicJwk: JsonWebKey | null;
@@ -121,6 +122,8 @@ interface StoredSession {
   createdAt: string;
   lastActiveAt: string;
   expiresAt: string;
+  isAdminSession?: boolean;
+  adminMfaVerified?: boolean;
 }
 
 interface StoredContactLink {
@@ -272,6 +275,7 @@ interface StoredOtpChallenge {
   browser: string;
   os: string;
   deviceType: 'Desktop' | 'Mobile' | 'Tablet' | 'API Client';
+  purpose?: 'login' | 'admin_login';
 }
 
 interface StoredWebAuthnCredential {
@@ -643,6 +647,7 @@ function sanitizeUser(user: StoredUser) {
     theme: user.theme === 'dark' ? 'dark' : 'light',
     authProvider: user.authProvider || 'local',
     emailVerified: user.emailVerified !== false,
+    mustChangePassword: Boolean(user.mustChangePassword),
     bio: user.bio,
     department: user.department,
     avatarWebp: user.avatarWebp || null,
@@ -906,6 +911,106 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     }
   }
 
+  // Secure initial administrator provisioning via backend environment variables only.
+  // Passwords are NEVER hardcoded in source code or stored in plaintext.
+  function provisionInitialAdminFromEnv() {
+    const adminEmail = (process.env.CRYPTOCHAT_ADMIN_EMAIL || '').trim().toLowerCase();
+    const adminPlainPassword = process.env.CRYPTOCHAT_ADMIN_PASSWORD || '';
+    const adminPasswordHash = (process.env.CRYPTOCHAT_ADMIN_PASSWORD_HASH || '').trim();
+    const adminPasswordSalt = (process.env.CRYPTOCHAT_ADMIN_PASSWORD_SALT || '').trim();
+    if (!adminEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail)) {
+      return;
+    }
+
+    const existing = store.users.find((u) => u.email === adminEmail && !u.isInteractiveStudyPeer);
+    if (existing) {
+      if (existing.role !== 'admin') {
+        existing.role = 'admin';
+        existing.emailVerified = true;
+        saveStore();
+        logEvent('info', 'admin_role_provisioned_from_env', { userId: existing.id });
+      }
+      return;
+    }
+
+    let hash = '';
+    let salt = '';
+    let mustChangePassword = false;
+    if (adminPasswordHash && adminPasswordSalt) {
+      hash = adminPasswordHash;
+      salt = adminPasswordSalt;
+    } else if (adminPlainPassword.length >= 12) {
+      const derived = hashPassword(adminPlainPassword);
+      hash = derived.hash;
+      salt = derived.salt;
+      mustChangePassword = true;
+    } else {
+      logEvent('warn', 'admin_env_password_missing_or_weak', {
+        note: 'Set CRYPTOCHAT_ADMIN_PASSWORD (>=12 chars) or CRYPTOCHAT_ADMIN_PASSWORD_HASH + SALT to provision initial admin.',
+      });
+      return;
+    }
+
+    const baseHandle = adminEmail.split('@')[0].replace(/[^a-z0-9_.-]/g, '_').slice(0, 24) || 'admin';
+    let username = baseHandle.length >= 3 ? baseHandle : 'cc_admin';
+    if (store.users.some((u) => u.username === username)) {
+      username = `${username.slice(0, 20)}_admin`;
+    }
+    const now = new Date().toISOString();
+    const adminUser: StoredUser = {
+      id: crypto.randomUUID(),
+      fullName: (process.env.CRYPTOCHAT_ADMIN_NAME || 'Platform Administrator').trim().slice(0, 80),
+      username,
+      email: adminEmail,
+      role: 'admin',
+      status: 'active',
+      theme: 'light',
+      passwordHash: hash,
+      passwordSalt: salt,
+      bio: 'CryptoChat Platform Administrator',
+      department: 'Security Operations',
+      createdAt: now,
+      online: false,
+      lastSeenAt: now,
+      lastLoginAt: null,
+      authProvider: 'local',
+      emailVerified: true,
+      mustChangePassword,
+      riskScore: 0,
+      securityAlertsCount: 0,
+      publicKeys: {
+        ecdhPublicJwk: null,
+        ecdsaPublicJwk: null,
+        fingerprint: 'ADMIN-OPS-ACCOUNT',
+        keyAlgorithm: 'ECDH P-256 / ECDSA P-256',
+        rotatedAt: now,
+      },
+      encryptionSettings: {
+        defaultCipher: 'AES-256-GCM',
+        keyAgreement: 'ECDH-P256',
+        signatureScheme: 'ECDSA-P256',
+        autoVerifySignatures: true,
+        alertOnKeyChange: true,
+        forwardSecrecy: true,
+        stripAttachmentMetadata: true,
+        keyRotationIntervalDays: 90,
+      },
+      accountSettings: {
+        emailNotifications: true,
+        securityAlerts: true,
+        desktopNotifications: true,
+        compactDensity: false,
+        readReceipts: true,
+        typingIndicators: true,
+      },
+    };
+    store.users.push(adminUser);
+    saveStore();
+    logEvent('info', 'initial_admin_provisioned', { userId: adminUser.id });
+  }
+
+  provisionInitialAdminFromEnv();
+
   function recordLoginAttempt(entry: Omit<StoredLoginActivity, 'id'>) {
     store.loginEvents.unshift({
       id: crypto.randomUUID(),
@@ -1001,12 +1106,20 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
   const ipRateBuckets = new Map<string, RateLimitBucket>();
   const accountLocks = new Map<string, LoginLockState>();
 
-  function checkIpRateLimit(req: Request, res: Response, scope: string): boolean {
+  function checkIpRateLimit(
+    req: Request,
+    res: Response,
+    scope: string,
+    customLimit?: number
+  ): boolean {
     const ip = extractClientIp(req);
     const key = `${scope}:${ip}`;
     const now = Date.now();
     const effectiveLimit =
-      options.rateLimitMax ?? store.securityConfig?.authRateLimitPer15m ?? DEFAULT_SECURITY_CONFIG.authRateLimitPer15m;
+      customLimit ??
+      options.rateLimitMax ??
+      store.securityConfig?.authRateLimitPer15m ??
+      DEFAULT_SECURITY_CONFIG.authRateLimitPer15m;
     const bucket = ipRateBuckets.get(key);
     if (!bucket || bucket.resetAt <= now) {
       ipRateBuckets.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
@@ -1141,6 +1254,23 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       saveStore();
       res.status(403).json({
         error: 'Access denied. Administrator privileges are required.',
+      });
+      return;
+    }
+    if (!req.authSession?.adminMfaVerified) {
+      const ip = extractClientIp(req);
+      recordSecurityEvent({
+        type: 'unauthorized_access',
+        severity: 'high',
+        userId: req.authUser.id,
+        identifier: req.authUser.username,
+        ipAddress: ip,
+        approxLocation: approximateLocationFromIp(ip, req),
+        summary: `Blocked admin route ${req.method} ${req.path} for session without completed admin MFA.`,
+      });
+      saveStore();
+      res.status(403).json({
+        error: 'Administrator MFA verification is required. Please sign in through Admin Sign In.',
       });
       return;
     }
@@ -1499,6 +1629,15 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       return;
     }
 
+    // Prevent public registration from hijacking a reserved administrator email
+    const reservedAdminEmail = (process.env.CRYPTOCHAT_ADMIN_EMAIL || '').trim().toLowerCase();
+    if (reservedAdminEmail && cleanEmail === reservedAdminEmail) {
+      res.status(409).json({
+        error: 'Unable to create account with that email or username. Please choose another.',
+      });
+      return;
+    }
+
     // Unified neutral conflict message to prevent account enumeration
     if (store.users.some((u) => u.email === cleanEmail || u.username === cleanUsername)) {
       res.status(409).json({
@@ -1668,6 +1807,8 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       rememberMe?: boolean;
       priorFailures?: number;
       methodLabel: string;
+      isAdminSession?: boolean;
+      adminMfaVerified?: boolean;
     }
   ): { rawToken: string; csrfToken: string } {
     const ua = parseUserAgent(req.headers['user-agent'] || '');
@@ -1716,8 +1857,9 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
 
     const rawToken = crypto.randomBytes(32).toString('hex');
     const csrfToken = crypto.randomBytes(32).toString('hex');
-    const ttlDays = meta.rememberMe ? 30 : 1;
-    const ttlSeconds = ttlDays * 24 * 60 * 60;
+    const isAdminSession = Boolean(meta.isAdminSession || user.role === 'admin');
+    // Admin sessions expire after 4 hours for security; regular user sessions stay 1 or 30 days.
+    const ttlSeconds = isAdminSession ? 4 * 60 * 60 : (meta.rememberMe ? 30 : 1) * 24 * 60 * 60;
     const session: StoredSession = {
       id: crypto.randomUUID(),
       tokenHash: hashToken(rawToken),
@@ -1731,6 +1873,8 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       createdAt: now,
       lastActiveAt: now,
       expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
+      isAdminSession,
+      adminMfaVerified: Boolean(meta.adminMfaVerified),
     };
 
     store.sessions.push(session);
@@ -1795,6 +1939,8 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       rememberMe?: boolean;
       priorFailures?: number;
       methodLabel: string;
+      isAdminSession?: boolean;
+      adminMfaVerified?: boolean;
     }
   ) {
     const { rawToken, csrfToken } = createSessionForUser(req, res, user, meta);
@@ -1802,6 +1948,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       token: rawToken,
       csrfToken,
       user: sanitizeUser(user),
+      mustChangePassword: Boolean(user.mustChangePassword),
     });
   }
 
@@ -2469,9 +2616,11 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     challenge.consumed = true;
     issueAuthenticatedSession(req, res, user, {
       identifier: challenge.identifier,
-      rememberMe: challenge.rememberMe,
+      rememberMe: user.role === 'admin' ? false : challenge.rememberMe,
       priorFailures: challenge.priorFailures ?? 0,
       methodLabel: 'Password + 2-Step OTP',
+      isAdminSession: user.role === 'admin',
+      adminMfaVerified: user.role === 'admin',
     });
   });
 
@@ -3145,6 +3294,7 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     const { hash, salt } = hashPassword(newPassword);
     user.passwordHash = hash;
     user.passwordSalt = salt;
+    user.mustChangePassword = false;
 
     if (revokeOthers) {
       store.sessions = store.sessions.filter(
@@ -3161,8 +3311,20 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
       approxLocation: approximateLocationFromIp(clientIp, req),
       summary: `Password changed for @${user.username}${revokeOthers ? ' (other sessions revoked)' : ''}.`,
     });
+    if (user.role === 'admin') {
+      recordAuditLog({
+        adminUserId: user.id,
+        adminUsername: user.username,
+        action: 'admin_password_changed',
+        targetType: 'user',
+        targetId: user.id,
+        targetLabel: `@${user.username}`,
+        summary: `Administrator @${user.username} updated their password.`,
+        ipAddress: clientIp,
+      });
+    }
     saveStore();
-    res.json({ ok: true });
+    res.json({ ok: true, user: sanitizeUser(user) });
   });
 
   // Sessions
@@ -4808,13 +4970,390 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
   });
 
   // =========================================================================
+  // Dedicated Administrator Authentication (Password + Mandatory MFA)
+  // =========================================================================
+  app.get('/api/admin/auth/status', (_req: Request, res: Response) => {
+    const hasAdmin = store.users.some((u) => u.role === 'admin' && !u.isInteractiveStudyPeer);
+    const mfaDeliveryConfigured = Boolean(
+      options.onOtpDispatched ||
+        process.env.RESEND_API_KEY?.trim() ||
+        process.env.OTP_WEBHOOK_URL?.trim()
+    );
+    res.json({
+      configured: hasAdmin,
+      mfaDeliveryConfigured,
+    });
+  });
+
+  app.post('/api/admin/auth/login', async (req: Request, res: Response) => {
+    // Stricter dedicated rate limit for admin sign-in (10 attempts per 15 minutes per IP)
+    if (!checkIpRateLimit(req, res, 'admin-login', 10)) return;
+
+    const { identifier, password } = req.body ?? {};
+    if (typeof identifier !== 'string' || typeof password !== 'string') {
+      res.status(400).json({ error: 'Administrator email/username and password are required.' });
+      return;
+    }
+
+    const cleanIdentifier = identifier.trim().toLowerCase();
+    const clientIp = extractClientIp(req);
+    const ua = parseUserAgent(req.headers['user-agent'] || '');
+    const now = new Date().toISOString();
+
+    const adminLockKey = `admin:${cleanIdentifier}`;
+    const lockState = accountLocks.get(adminLockKey);
+    if (lockState && lockState.lockedUntil > Date.now()) {
+      const mins = Math.max(1, Math.ceil((lockState.lockedUntil - Date.now()) / 60000));
+      res.status(429).json({
+        error: `Administrator sign-in temporarily locked after repeated failures. Try again in ${mins} minute(s).`,
+      });
+      return;
+    }
+
+    const user = store.users.find(
+      (u) =>
+        !u.isInteractiveStudyPeer &&
+        (u.email === cleanIdentifier || u.username === cleanIdentifier)
+    );
+
+    const hasAdminConfigured = store.users.some(
+      (u) => u.role === 'admin' && !u.isInteractiveStudyPeer
+    );
+    if (!hasAdminConfigured) {
+      dummyPasswordWork(password);
+      res.status(503).json({
+        error:
+          'Administrator account is not provisioned yet. Set CRYPTOCHAT_ADMIN_EMAIL and CRYPTOCHAT_ADMIN_PASSWORD in server environment variables.',
+      });
+      return;
+    }
+
+    const isPasswordValid =
+      user && user.passwordHash && user.passwordSalt
+        ? verifyPassword(password, user.passwordHash, user.passwordSalt)
+        : (dummyPasswordWork(password), false);
+
+    // Strictly require admin role and valid password — return generic error to avoid enumeration
+    if (!user || user.role !== 'admin' || !isPasswordValid) {
+      const nextFailures = (lockState?.failures ?? 0) + 1;
+      const shouldLock = nextFailures >= 5;
+      accountLocks.set(adminLockKey, {
+        failures: nextFailures,
+        lockedUntil: shouldLock ? Date.now() + 15 * 60 * 1000 : 0,
+      });
+
+      const intel = ipSecurityService.assessConnection(clientIp, req, {
+        priorFailures: nextFailures,
+        config: store.securityConfig,
+      });
+      recordLoginAttempt({
+        userId: user?.id ?? null,
+        identifier: cleanIdentifier,
+        username: user?.username ?? null,
+        email: user?.email ?? null,
+        ipAddress: clientIp,
+        approxLocation: intel.approxLocation,
+        browser: ua.browser,
+        os: ua.os,
+        deviceType: ua.deviceType,
+        status: 'failed',
+        failureReason: user && user.role !== 'admin' ? 'Non-admin attempted admin login' : 'Invalid admin credentials',
+        isNewDevice: false,
+        isUnusual: true,
+        unusualReason: shouldLock
+          ? 'Admin account temporarily locked after 5 failed attempts'
+          : user && user.role !== 'admin'
+            ? 'Standard user attempted Admin Sign In'
+            : 'Failed administrator sign-in attempt',
+        ipType: intel.ipType,
+        isp: intel.isp,
+        riskScore: Math.max(intel.riskScore, shouldLock ? 85 : 55),
+        riskLevel: shouldLock ? 'high' : 'medium',
+        riskSignals: intel.riskSignals,
+        vpnDetected: intel.vpnDetected,
+        proxyDetected: intel.proxyDetected,
+        torDetected: intel.torDetected,
+        createdAt: now,
+      });
+      recordSecurityEvent({
+        type: shouldLock ? 'admin_login_lockout' : 'admin_login_failed',
+        severity: 'high',
+        userId: user?.id ?? null,
+        identifier: cleanIdentifier,
+        ipAddress: clientIp,
+        approxLocation: intel.approxLocation,
+        summary: user && user.role !== 'admin'
+          ? `Non-administrator @${user.username} attempted Admin Sign In.`
+          : `Failed administrator sign-in attempt for "${cleanIdentifier}"${shouldLock ? ' (locked 15m)' : ''}.`,
+      });
+      saveStore();
+      res.status(shouldLock ? 429 : 401).json({
+        error: shouldLock
+          ? 'Too many failed administrator sign-in attempts. Locked for 15 minutes.'
+          : 'Invalid administrator credentials.',
+      });
+      return;
+    }
+
+    if (user.status === 'suspended' || user.status === 'banned') {
+      res.status(403).json({ error: 'This administrator account is currently disabled.' });
+      return;
+    }
+
+    accountLocks.delete(adminLockKey);
+
+    // Invalidate prior unconsumed admin MFA challenges for this admin
+    store.otpChallenges = (store.otpChallenges || []).map((c) =>
+      c.userId === user.id && c.purpose === 'admin_login' && !c.consumed
+        ? { ...c, consumed: true }
+        : c
+    );
+
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    const { hash: codeHash, salt: codeSalt } = hashPassword(otpCode);
+    const challengeId = crypto.randomUUID();
+    const nowMs = Date.now();
+    const expiresAt = new Date(nowMs + 5 * 60 * 1000).toISOString();
+    const resendAvailableAt = new Date(nowMs + 60 * 1000).toISOString();
+    const maskedDestination = maskEmailAddress(user.email);
+
+    const challenge: StoredOtpChallenge = {
+      id: challengeId,
+      userId: user.id,
+      identifier: cleanIdentifier,
+      email: user.email,
+      maskedDestination,
+      codeHash,
+      codeSalt,
+      attempts: 0,
+      maxAttempts: 5,
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt,
+      resendAvailableAt,
+      consumed: false,
+      rememberMe: false, // Admin sessions never use 30-day persistence
+      priorFailures: lockState?.failures ?? 0,
+      ipAddress: clientIp,
+      browser: ua.browser,
+      os: ua.os,
+      deviceType: ua.deviceType,
+      purpose: 'admin_login',
+    };
+
+    try {
+      const dispatchResult = await dispatchOtpChallenge({
+        userId: user.id,
+        email: user.email,
+        challengeId,
+        code: otpCode,
+      });
+
+      if (!dispatchResult.delivered && process.env.NODE_ENV === 'production') {
+        res.status(503).json({
+          error:
+            'Mandatory administrator MFA delivery is unavailable until RESEND_API_KEY or OTP_WEBHOOK_URL is configured.',
+        });
+        return;
+      }
+
+      store.otpChallenges.push(challenge);
+      if (store.otpChallenges.length > 500) {
+        store.otpChallenges = store.otpChallenges.slice(-500);
+      }
+      saveStore();
+
+      res.json({
+        requiresMfa: true,
+        challengeId: challenge.id,
+        maskedDestination,
+        expiresInSeconds: 300,
+        resendCooldownSeconds: 60,
+        deliveryConfigured: dispatchResult.delivered,
+      });
+    } catch {
+      res.status(503).json({
+        error: 'Unable to send administrator verification code right now. Please try again shortly.',
+      });
+    }
+  });
+
+  app.post('/api/admin/auth/mfa/verify', (req: Request, res: Response) => {
+    if (!checkIpRateLimit(req, res, 'admin-mfa-verify', 10)) return;
+
+    const { challengeId, code } = req.body ?? {};
+    if (typeof challengeId !== 'string' || typeof code !== 'string') {
+      res.status(400).json({ error: 'Verification challenge and 6-digit MFA code are required.' });
+      return;
+    }
+
+    const cleanCode = code.replace(/\s+/g, '').trim();
+    if (!/^\d{6}$/.test(cleanCode)) {
+      res.status(400).json({ error: 'Invalid or expired MFA code.' });
+      return;
+    }
+
+    const challenge = (store.otpChallenges || []).find(
+      (c) => c.id === challengeId && c.purpose === 'admin_login'
+    );
+    if (!challenge || challenge.consumed) {
+      res.status(401).json({ error: 'Invalid or expired MFA code.' });
+      return;
+    }
+    if (new Date(challenge.expiresAt).getTime() <= Date.now()) {
+      challenge.consumed = true;
+      saveStore();
+      res.status(401).json({ error: 'MFA verification code has expired. Please sign in again.' });
+      return;
+    }
+    if (challenge.attempts >= challenge.maxAttempts) {
+      challenge.consumed = true;
+      saveStore();
+      res.status(429).json({
+        error: 'Too many invalid MFA attempts. Please restart administrator sign-in.',
+      });
+      return;
+    }
+
+    if (!verifyPassword(cleanCode, challenge.codeHash, challenge.codeSalt)) {
+      challenge.attempts += 1;
+      const exhausted = challenge.attempts >= challenge.maxAttempts;
+      if (exhausted) {
+        challenge.consumed = true;
+        const clientIp = extractClientIp(req);
+        recordSecurityEvent({
+          type: 'admin_mfa_failed',
+          severity: 'high',
+          userId: challenge.userId,
+          identifier: challenge.identifier,
+          ipAddress: clientIp,
+          approxLocation: approximateLocationFromIp(clientIp, req),
+          summary: `Administrator MFA challenge locked after ${challenge.maxAttempts} invalid codes.`,
+        });
+      }
+      saveStore();
+      res.status(exhausted ? 429 : 401).json({
+        error: exhausted
+          ? 'Too many invalid MFA attempts. Please restart administrator sign-in.'
+          : 'Invalid or expired MFA code.',
+      });
+      return;
+    }
+
+    const user = store.users.find(
+      (u) => u.id === challenge.userId && !u.isInteractiveStudyPeer && u.role === 'admin'
+    );
+    if (!user || user.status === 'suspended' || user.status === 'banned') {
+      challenge.consumed = true;
+      saveStore();
+      res.status(403).json({ error: 'Administrator account is unavailable.' });
+      return;
+    }
+
+    challenge.consumed = true;
+    const clientIp = extractClientIp(req);
+    recordAuditLog({
+      adminUserId: user.id,
+      adminUsername: user.username,
+      action: 'admin_login_success',
+      targetType: 'user',
+      targetId: user.id,
+      targetLabel: `@${user.username}`,
+      summary: `Administrator @${user.username} signed in with mandatory MFA.`,
+      ipAddress: clientIp,
+    });
+    issueAuthenticatedSession(req, res, user, {
+      identifier: challenge.identifier,
+      rememberMe: false,
+      priorFailures: challenge.priorFailures ?? 0,
+      methodLabel: 'Admin Sign In + Mandatory MFA',
+      isAdminSession: true,
+      adminMfaVerified: true,
+    });
+  });
+
+  app.post('/api/admin/auth/mfa/resend', async (req: Request, res: Response) => {
+    if (!checkIpRateLimit(req, res, 'admin-mfa-resend', 10)) return;
+
+    const { challengeId } = req.body ?? {};
+    if (typeof challengeId !== 'string' || !challengeId.trim()) {
+      res.status(400).json({ error: 'Challenge ID is required.' });
+      return;
+    }
+    const prev = (store.otpChallenges || []).find(
+      (c) => c.id === challengeId.trim() && c.purpose === 'admin_login'
+    );
+    if (!prev || prev.consumed) {
+      res.status(404).json({ error: 'MFA challenge is no longer active. Please sign in again.' });
+      return;
+    }
+    const waitMs = new Date(prev.resendAvailableAt).getTime() - Date.now();
+    if (waitMs > 0) {
+      res.status(429).json({
+        error: `Please wait ${Math.ceil(waitMs / 1000)} seconds before requesting a new code.`,
+      });
+      return;
+    }
+    const user = store.users.find(
+      (u) => u.id === prev.userId && u.role === 'admin' && u.status === 'active'
+    );
+    if (!user) {
+      res.status(403).json({ error: 'Administrator account unavailable.' });
+      return;
+    }
+
+    prev.consumed = true;
+    const otpCode = String(crypto.randomInt(100000, 1000000));
+    const { hash: codeHash, salt: codeSalt } = hashPassword(otpCode);
+    const nowMs = Date.now();
+    const nextChallenge: StoredOtpChallenge = {
+      ...prev,
+      id: crypto.randomUUID(),
+      codeHash,
+      codeSalt,
+      attempts: 0,
+      createdAt: new Date(nowMs).toISOString(),
+      expiresAt: new Date(nowMs + 5 * 60 * 1000).toISOString(),
+      resendAvailableAt: new Date(nowMs + 60 * 1000).toISOString(),
+      consumed: false,
+      purpose: 'admin_login',
+    };
+
+    try {
+      const dispatchResult = await dispatchOtpChallenge({
+        userId: user.id,
+        email: user.email,
+        challengeId: nextChallenge.id,
+        code: otpCode,
+      });
+      if (!dispatchResult.delivered && process.env.NODE_ENV === 'production') {
+        res.status(503).json({
+          error: 'MFA email delivery is unavailable until RESEND_API_KEY or OTP_WEBHOOK_URL is configured.',
+        });
+        return;
+      }
+      store.otpChallenges = [...(store.otpChallenges || []), nextChallenge].slice(-500);
+      saveStore();
+      res.json({
+        requiresMfa: true,
+        challengeId: nextChallenge.id,
+        maskedDestination: nextChallenge.maskedDestination,
+        expiresInSeconds: 300,
+        resendCooldownSeconds: 60,
+        deliveryConfigured: dispatchResult.delivered,
+      });
+    } catch {
+      res.status(503).json({ error: 'Unable to resend administrator MFA code right now.' });
+    }
+  });
+
+  // =========================================================================
   // Administrator Authorization & Admin Panel APIs (Zero Private Content Access)
   // =========================================================================
   app.get('/api/admin/status', requireAuth, (req: AuthedRequest, res: Response) => {
     const hasAnyAdmin = store.users.some((u) => u.role === 'admin');
     const envConfigured = Boolean(process.env.CRYPTOCHAT_ADMIN_PASSCODE?.trim());
     res.json({
-      isAdmin: req.authUser!.role === 'admin',
+      isAdmin: req.authUser!.role === 'admin' && Boolean(req.authSession?.adminMfaVerified),
       hasAnyAdmin,
       envConfigured,
     });
@@ -4890,6 +5429,10 @@ export async function createCryptoChatApp(options: CreateAppOptions = {}): Promi
     }
 
     req.authUser!.role = 'admin';
+    if (req.authSession) {
+      req.authSession.isAdminSession = true;
+      req.authSession.adminMfaVerified = true;
+    }
     recordAuditLog({
       adminUserId: req.authUser!.id,
       adminUsername: req.authUser!.username,

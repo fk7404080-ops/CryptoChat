@@ -47,6 +47,7 @@ export interface UserProfile {
   lastLoginAt?: string | null;
   authProvider?: 'local' | 'google';
   emailVerified?: boolean;
+  mustChangePassword?: boolean;
   publicKeys: PublicKeyBundle;
   encryptionSettings: UserEncryptionSettings;
   accountSettings: UserAccountSettings;
@@ -354,6 +355,15 @@ export interface OtpChallengeInfo {
   deliveryConfigured: boolean;
 }
 
+export interface AdminMfaChallengeInfo {
+  requiresMfa: true;
+  challengeId: string;
+  maskedDestination: string;
+  expiresInSeconds: number;
+  resendCooldownSeconds: number;
+  deliveryConfigured: boolean;
+}
+
 export interface WebAuthnCredentialSummary {
   id: string;
   credentialId: string;
@@ -419,6 +429,7 @@ export type AppRoute =
   | '/lab/vigenere'
   | '/academic-access'
   | '/admin-access'
+  | '/admin/login'
   | '/admin'
   | '/admin/users'
   | '/admin/sessions'
