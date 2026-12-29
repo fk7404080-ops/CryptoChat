@@ -3,6 +3,7 @@ import { Loader2, ShieldAlert } from 'lucide-react';
 import { AppProvider, useApp } from './context/AppContext';
 import { Intro } from './components/Intro';
 import { ToastContainer } from './components/UI';
+import { AppLoader } from './components/AppLoader';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { DynamicCallOverlay } from './components/DynamicCallOverlay';
 import { LandingPage } from './pages/LandingPage';
@@ -70,14 +71,7 @@ const AuthGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   }, [authInitializing, navigate, user]);
 
   if (authInitializing) {
-    return (
-      <div className="min-h-screen bg-[var(--cc-canvas)] text-[var(--cc-text-secondary)] flex items-center justify-center">
-        <div className="flex items-center gap-2.5 text-sm">
-          <Loader2 className="w-4 h-4 animate-spin text-blue-700 dark:text-blue-400" />
-          <span>Loading workspace…</span>
-        </div>
-      </div>
-    );
+    return <AppLoader label="Loading workspace…" />;
   }
 
   if (!user) {
@@ -98,7 +92,7 @@ const AcademicGate: React.FC<{ children: React.ReactNode }> = ({ children }) => 
 
   if (authInitializing) {
     return (
-      <div className="min-h-screen bg-[var(--cc-canvas)] text-[var(--cc-text-secondary)] flex items-center justify-center">
+      <div className="min-h-dvh bg-[var(--cc-canvas)] text-[var(--cc-text-secondary)] flex items-center justify-center">
         <div className="flex items-center gap-2.5 text-sm">
           <Loader2 className="w-4 h-4 animate-spin text-blue-700 dark:text-blue-400" />
           <span>Checking access…</span>
@@ -129,7 +123,7 @@ const AdminGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 
   if (authInitializing) {
     return (
-      <div className="min-h-screen bg-[var(--cc-canvas)] text-[var(--cc-text-secondary)] flex items-center justify-center">
+      <div className="min-h-dvh bg-[var(--cc-canvas)] text-[var(--cc-text-secondary)] flex items-center justify-center">
         <div className="flex items-center gap-2.5 text-sm">
           <Loader2 className="w-4 h-4 animate-spin text-blue-700 dark:text-blue-400" />
           <span>Verifying administrator privileges…</span>
@@ -144,7 +138,7 @@ const AdminGate: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 
   if (user.role !== 'admin') {
     return (
-      <div className="min-h-screen bg-slate-50 dark:bg-[#070b16] text-slate-900 dark:text-slate-100 flex items-center justify-center p-4">
+      <div className="min-h-dvh bg-slate-50 dark:bg-[#070b16] text-slate-900 dark:text-slate-100 flex items-center justify-center p-4">
         <div className="max-w-md w-full rounded-xl bg-white dark:bg-[#0d1424] border border-slate-200 dark:border-slate-800/90 p-6 sm:p-8 text-center space-y-4">
           <div className="w-11 h-11 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800/70 flex items-center justify-center text-rose-600 dark:text-rose-400 mx-auto">
             <ShieldAlert className="w-5 h-5" />
@@ -334,12 +328,7 @@ export default function App() {
         <Intro />
         <Suspense
           fallback={
-            <div className="min-h-screen bg-[var(--cc-canvas)] text-[var(--cc-text-secondary)] flex items-center justify-center">
-              <div className="flex items-center gap-2.5 text-sm">
-                <Loader2 className="w-4 h-4 animate-spin text-blue-700 dark:text-blue-400" />
-                <span>Loading view…</span>
-              </div>
-            </div>
+            <AppLoader label="Loading view…" />
           }
         >
           <RouterView />

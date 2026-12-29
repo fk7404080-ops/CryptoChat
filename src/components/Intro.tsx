@@ -282,8 +282,8 @@ export const Intro: React.FC = () => {
       )}
 
       {phase === 'loading' && (
-        <div className="relative flex h-full w-full flex-col items-center justify-center px-6 text-center bg-[radial-gradient(ellipse_at_top,_#122347_0%,_#070b16_62%,_#050811_100%)] animate-[cc-fade-in_240ms_ease-out]">
-          <div className="relative flex h-24 w-24 items-center justify-center">
+        <div className="relative flex h-full w-full flex-col items-center justify-center px-6 py-[env(safe-area-inset-top)] text-center bg-[radial-gradient(ellipse_at_top,_#122347_0%,_#070b16_62%,_#050811_100%)] animate-[cc-fade-in_240ms_ease-out]">
+          <div className="relative flex h-16 w-16 items-center justify-center sm:h-20 sm:w-20 lg:h-24 lg:w-24">
             {/* Ambient radial glow */}
             <div
               aria-hidden="true"
@@ -294,20 +294,20 @@ export const Intro: React.FC = () => {
               aria-hidden="true"
               className="absolute inset-0 rounded-full border-2 border-blue-500/20 border-t-blue-400 border-r-blue-500/60 animate-spin"
             />
-            <BrandMark className="relative h-12 w-12 drop-shadow-[0_4px_16px_rgba(37,99,235,0.45)]" />
+            <BrandMark className="relative h-8 w-8 sm:h-10 sm:w-10 lg:h-12 lg:w-12 drop-shadow-[0_4px_16px_rgba(37,99,235,0.45)]" />
           </div>
 
-          <p className="mt-6 font-display text-2xl font-bold tracking-tight text-white">
+          <p className="mt-5 font-display text-xl font-bold tracking-tight text-white sm:mt-6 sm:text-2xl lg:text-3xl">
             CryptoChat
           </p>
-          <p className="mt-1.5 text-xs sm:text-sm text-blue-200/80">
+          <p className="mt-1.5 max-w-xs text-xs text-blue-200/80 sm:text-sm lg:text-base">
             Initializing your private workspace…
           </p>
 
           {/* Indeterminate progress indicator */}
           <div
             aria-hidden="true"
-            className="mt-6 h-1 w-44 overflow-hidden rounded-full bg-white/10"
+            className="mt-6 h-1 w-36 overflow-hidden rounded-full bg-white/10 sm:w-44 lg:w-56"
           >
             <div className="h-full w-1/2 rounded-full bg-gradient-to-r from-blue-500 via-sky-400 to-blue-500 animate-[cc-loading-slide_1.15s_ease-in-out_infinite]" />
           </div>
