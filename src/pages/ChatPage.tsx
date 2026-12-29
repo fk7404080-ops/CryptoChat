@@ -1343,7 +1343,7 @@ export const ChatPage: React.FC = () => {
         <section
           aria-label="Active thread"
           style={
-            hasOpenThread && mobileViewport
+            hasOpenThread && mobileViewport?.keyboardOpen
               ? {
                   top: `${mobileViewport.offsetTop}px`,
                   height: `${mobileViewport.height}px`,
@@ -1353,7 +1353,7 @@ export const ChatPage: React.FC = () => {
           }
           className={`${
             hasOpenThread
-              ? 'fixed inset-x-0 top-0 z-40 md:static md:inset-auto flex h-[100dvh] md:h-full'
+              ? 'fixed inset-x-0 top-0 bottom-0 z-40 md:static md:inset-auto flex md:h-full'
               : 'hidden md:flex'
           } relative flex-1 min-w-0 min-h-0 flex-col overflow-hidden overscroll-none chat-wallpaper-bg`}
         >
